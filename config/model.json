@@ -1,0 +1,45 @@
+{
+	"model": {
+		"algo": "swinjscc",
+		"input_channels": 3,
+		"num_classes": 10
+	},
+	"training": {
+		"batch_size": 1,
+		"dataset": "cifar10",
+		"base_snr": 20,
+		"snr_list": [10, 20, 30, 40]
+	},
+	"channel": {
+		"type": "AWGN",
+		"number": 32,
+		"downsample": 2,
+		"active": true
+	},
+	"encoder": {
+		"img_size": [32, 32],
+		"patch_size": 2,
+		"in_chans": 3,
+		"embed_dims": [64, 128],
+		"depths": [2, 4],
+		"num_heads": [4, 8],
+		"C": 32,
+		"window_size": 2,
+		"mlp_ratio": 4.0,
+		"qkv_bias": true,
+		"qk_scale": false,
+		"patch_norm": true
+	},
+	"decoder": {
+		"img_size": [32, 32],
+		"embed_dims": [128, 64],
+		"depths": [4, 2],
+		"num_heads": [8, 4],
+		"C": 32,
+		"window_size": 2,
+		"mlp_ratio": 4.0,
+		"qkv_bias": true,
+		"qk_scale": false,
+		"patch_norm": true
+	}
+}
