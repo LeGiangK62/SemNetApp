@@ -231,7 +231,8 @@ class FederatedGUI:
         # self._setup_styles()
         # self._create_widgets()
         # self._setup_logging()
-        # self._start_background_tasks()     
+        # self._start_background_tasks()   
+        self.node_thread = None  
         
         if DEMO_MODE:
             self.root.after(1000, lambda: self._log("Running in demo mode", "WARNING"))
@@ -1022,7 +1023,8 @@ class FederatedGUI:
             
             # Start node in background
             self.node = FederatedNode(config)
-            threading.Thread(target=self._run_node, daemon=True).start()
+            self.node_thread = threading.Thread(target=self._run_node, daemon=True)
+            self.node_thread.start()
             
             self._set_running(True)
             self._log("Federated node started successfully", "INFO")
@@ -1060,12 +1062,11 @@ class FederatedGUI:
     
     def _create_node_config(self):
         """Create node configuration object"""
-        if self.sim_mode_var.get():
-            src_ip = "127.0.0.1"
-            dst_ip = "127.0.0.1"
-        else:
-            src_ip = self.src_ip_var.get()
-            dst_ip = self.dst_ip_var.get()
+        src_ip, dst_ip, sim_mode = (
+            ("127.0.0.1", "127.0.0.1", True)
+            if self.sim_mode_var.get() == 'True'
+            else (self.src_ip_var.get(), self.dst_ip_var.get(), False)
+        )
 
         return FederatedNodeConfig(
             role=self.role_var.get(),
@@ -1077,7 +1078,7 @@ class FederatedGUI:
                 src_port=int(self.src_port_var.get()),
                 dst_ip=dst_ip,
                 dst_port=int(self.dst_port_var.get()),
-                sim_mode=self.sim_mode_var.get()
+                sim_mode=sim_mode
             ),
             model=ModelConfig(
                 config_path=self.model_config_var.get(),
@@ -1108,7 +1109,13 @@ class FederatedGUI:
     def _stop_node_thread(self):
         """Stop node in background"""
         try:
-            self.node.stop()
+            if self.node:
+                self.node.stop()
+            
+            # Add this: Wait for the thread to terminate
+            if self.node_thread:
+                self.node_thread.join(timeout=1)
+
             self.root.after(0, lambda: self._on_node_stopped())
         except Exception as e:
             self.root.after(0, lambda: self._log(f"Error stopping node: {e}", "ERROR"))
@@ -1118,6 +1125,10 @@ class FederatedGUI:
         self._set_running(False)
         self._log("Node stopped successfully", "INFO")
         self.activity_progress.set_progress(0)
+        
+        # Add these lines to reset the state
+        self.node = None
+        self.node_thread = None
     
     def _send_weight(self):
         """Send weights with progress feedback"""

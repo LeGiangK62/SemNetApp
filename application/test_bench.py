@@ -60,11 +60,15 @@ def run_test_client(config_path, checkpoint_path):
     try:
         config = FederatedNodeConfig(
             role="client",
+            image_folder = "./images",
             training_mode="manual",
+            interactive_mode=True,
             network=NetworkConfig(
-                src_port=9998,
-                dst_port=9999,
-                sim_mode=True
+                src_ip="10.0.1.2",
+                dst_ip="10.0.1.1",
+                src_port=4048,
+                dst_port=4048,
+                sim_mode=False
             ),
             model=ModelConfig(
                 config_path=config_path,
@@ -80,7 +84,7 @@ def run_test_client(config_path, checkpoint_path):
         
         with FederatedNode(config) as node:
             print("Test client started. Available commands:")
-            print("  send_weight, send_image, receive_image, test_quality, stats, help, exit")
+            print("  send_weight, send_image, show_received, clear_received, stats, help, exit")
             node.wait()
             
     except Exception as e:
@@ -96,11 +100,15 @@ def run_test_server(config_path, checkpoint_path):
     try:
         config = FederatedNodeConfig(
             role="server",
+            image_folder = "./images",
             training_mode="manual",
+            interactive_mode=True,
             network=NetworkConfig(
-                src_port=9999,
-                dst_port=9998,
-                sim_mode=True
+                src_ip="10.0.1.1",
+                dst_ip="10.0.1.2",
+                src_port=4048,
+                dst_port=4048,
+                sim_mode=False
             ),
             model=ModelConfig(
                 config_path=config_path,
@@ -116,6 +124,7 @@ def run_test_server(config_path, checkpoint_path):
         
         with FederatedNode(config) as node:
             print("Test server started. Available commands:")
+            print("  send_weight, send_image, show_received, clear_received, stats, help, exit")
             node.wait()
             
     except Exception as e:

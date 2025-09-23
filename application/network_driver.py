@@ -72,8 +72,8 @@ class NetworkDriverEntity:
     """
     
     # Constants
-    MAX_CHUNK_SIZE = 60000  # Stay well below 65KB UDP limit
-    CHUNK_DELAY = 0.001     # Delay between chunks (seconds)
+    MAX_CHUNK_SIZE = 6000  # Stay well below 65KB UDP limit
+    CHUNK_DELAY = 0.01     # Delay between chunks (seconds)
     SOCKET_TIMEOUT = 2.0    # Socket timeout (seconds)
     RETRY_ATTEMPTS = 3      # Number of retry attempts for sending
     
@@ -94,18 +94,21 @@ class NetworkDriverEntity:
             sim_mode: Simulation mode (bypasses interface check)
         """
         # Network
-        self.tun_iface = tun_iface
+        # self.tun_iface = tun_iface
+        # if self.tun_iface and not sim_mode:
+        #     self.src_addr = get_ip_from_iface(self.tun_iface)
+        # else:
+        #     self.src_addr = src_addr
 
-        if self.tun_iface and not sim_mode:
-            self.src_addr = get_ip_from_iface(self.tun_iface)
-        else:
-            self.src_addr = src_addr
-
+        self.src_addr = src_addr
         self.sim_mode = sim_mode
         
         self.sock: Optional[socket.socket] = None
         self.dst_addr = dst_addr
-        
+
+        ip_last = src_addr[0].split('.')[-1]   # take last octet
+        self.tun_iface = f"oaitun_ue{ip_last}"
+
         # Data queues (thread-safe)
         self.send_queue: Queue = Queue()
         self.receive_queue: Queue = Queue()
@@ -144,18 +147,28 @@ class NetworkDriverEntity:
     def init_connection(self) -> bool:
         """Initialize network connection"""
         try:
-            # Check interface
-            if not self.detect_interface():
-                return False
-            
             # Create UDP socket
             self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             self.sock.settimeout(self.SOCKET_TIMEOUT)
-            
+            # self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+
+            # Force bind to oaitun_ueX (needs root privileges)
+            if not self.sim_mode:
+                self.sock.setsockopt(
+                    socket.SOL_SOCKET,
+                    socket.SO_BINDTODEVICE,
+                    self.tun_iface.encode()
+                )
+                logger.info(f"Socket bound to device {self.tun_iface}")
+
+                self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+
+            # Bind to source address
             self.sock.bind(self.src_addr)
-            
+
+            logger.info(f"Socket bound to {self.src_addr}")
             return True
-            
+
         except Exception as e:
             logger.error(f"Failed to initialize connection: {e}")
             return False
