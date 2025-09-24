@@ -50,7 +50,7 @@ def create_test_environment():
     return config_path, checkpoint_path
 
 
-def run_test_client(config_path, checkpoint_path):
+def run_test_client(config_path, checkpoint_path, src_ip, dst_ip):
     """Run a test client node."""
     print("Starting test client node...")
     
@@ -64,10 +64,10 @@ def run_test_client(config_path, checkpoint_path):
             training_mode="manual",
             interactive_mode=True,
             network=NetworkConfig(
-                src_ip="10.0.1.2",
-                dst_ip="10.0.1.1",
-                src_port=4048,
-                dst_port=4048,
+                src_ip=src_ip,
+                dst_ip=dst_ip,
+                src_port=9999,
+                dst_port=9999,
                 sim_mode=False
             ),
             model=ModelConfig(
@@ -106,8 +106,8 @@ def run_test_server(config_path, checkpoint_path):
             network=NetworkConfig(
                 src_ip="10.0.1.1",
                 dst_ip="10.0.1.2",
-                src_port=4048,
-                dst_port=4048,
+                src_port=9999,
+                dst_port=9999,
                 sim_mode=False
             ),
             model=ModelConfig(
@@ -130,27 +130,31 @@ def run_test_server(config_path, checkpoint_path):
     except Exception as e:
         print(f"Error running test server: {e}")
 
-
 def main():
     """Main test script entry point."""
     if len(sys.argv) < 2:
         print("Usage:")
-        print("  python test_bench.py client   # Run test client")
-        print("  python test_bench.py server   # Run test server")
+        print("  python test_bench.py client <src_ip> <dst_ip>  # Run test from src_ip to dst_ip")
+        print("  python test_bench.py server                    # Run test server")
         return
     
-    command = sys.argv[1].lower()
-    
+    role = sys.argv[1].lower()
     config_path, checkpoint_path = create_test_environment()
 
-    if command == "client":
-        run_test_client(config_path, checkpoint_path)
-    elif command == "server":
-        run_test_server(config_path, checkpoint_path)
-    else:
-        print(f"Unknown command: {command}")
-        print("Available commands: setup, client, server")
+    if role == "client":
+        if len(sys.argv) < 4:
+            print("Error: client mode requires <src_ip> and <dst_ip>")
+            return
+        src_ip = sys.argv[2]
+        dst_ip = sys.argv[3]
+        run_test_client(config_path, checkpoint_path, src_ip, dst_ip)
 
+    elif role == "server":
+        run_test_server(config_path, checkpoint_path)
+
+    else:
+        print(f"Unknown command: {role}")
+        print("Available commands: client, server")
 
 if __name__ == "__main__":
     main()

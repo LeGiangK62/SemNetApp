@@ -609,9 +609,11 @@ class FederatedGUI:
 
         network_configs = [
             ("Source IP", "src_ip_var", "127.0.0.1"),
-            ("Source Port", "src_port_var", "9998"),
+            ("Source Port", "src_port_var", "9999"),
             ("Destination IP", "dst_ip_var", "127.0.0.1"),
             ("Destination Port", "dst_port_var", "9999"),
+            ("Server IP", "server_ip_var", "10.0.1.1"),
+            ("Server Port", "server_port_var", "9999"),
             ("Simulation Mode", "sim_mode_var", ["True", "False"], "True"),
         ]
 
@@ -1078,6 +1080,8 @@ class FederatedGUI:
                 src_port=int(self.src_port_var.get()),
                 dst_ip=dst_ip,
                 dst_port=int(self.dst_port_var.get()),
+                server_ip=self.server_ip_var.get(),
+                server_port=int(self.server_port_var.get()),
                 sim_mode=sim_mode
             ),
             model=ModelConfig(

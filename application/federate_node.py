@@ -65,10 +65,12 @@ class NetworkConfig:
     """Network driver configuration."""
     interface: str = "tun0"
     src_ip: str = "127.0.0.1"
-    src_port: int = 9998
+    src_port: int = 9999
     dst_ip: str = "127.0.0.1"
     dst_port: int = 9999
-    sim_mode: bool = True
+    server_ip: str = "10.0.1.1"
+    server_port: int = 9999
+    sim_mode: bool = False
 
 
 @dataclass
@@ -136,6 +138,7 @@ class FederatedNode:
     RECEIVE_TIMEOUT = 60.0
     THREAD_JOIN_TIMEOUT = 2.0
     WATCH_DRIVER_INTERVAL = 0.2
+    DEFAULT_PORT = 9999
 
     def __init__(self, config: FederatedNodeConfig):
         """
@@ -166,7 +169,9 @@ class FederatedNode:
         
         # Create fresh directory
         self._received_images_dir.mkdir(parents=True, exist_ok=True)
-        logger.info(f"Created fresh directory: {self._received_images_dir}")   
+        logger.info(f"Created fresh directory: {self._received_images_dir}")
+
+        self.dst_addr = self.config.network.dst_ip
 
         # Initialize components
         try:
@@ -193,11 +198,23 @@ class FederatedNode:
 
     def _init_components(self):
         """Initialize network driver, model, and image processor."""
+        if self.role == NodeRole.CLIENT:
+            src_ip = self.config.network.src_ip
+            src_port = self.config.network.src_port
+
+            dest_ip = self.config.network.server_ip
+            dest_port = self.config.network.server_port
+        else:
+            src_ip = self.config.network.server_ip
+            src_port = self.config.network.server_port
+            
+            dest_ip = self.config.network.dst_ip
+            dest_port = self.config.network.dst_port
+
         # Network driver
         self.driver = NetworkDriverEntity(
-            tun_iface=self.config.network.interface,
-            src_addr=(self.config.network.src_ip, self.config.network.src_port),
-            dst_addr=(self.config.network.dst_ip, self.config.network.dst_port),
+            src_addr=(src_ip, src_port),
+            dst_addr=(dest_ip, dest_port),
             sim_mode=self.config.network.sim_mode
         )
 
@@ -313,12 +330,20 @@ class FederatedNode:
             # Create header with shape information
             # Format: 
             #   data_type (1 byte) + 
+            #   dest_ip_len (1 byte) +
+            #   dest_ip_str +
             #   num_dims (1 byte) + 
             #   dimensions (4 bytes each) + 
             #   dtype_len (1 byte) + 
             #   dtype_str + 
             #   data
             header = bytes([DataType.IMAGE])
+
+            # Add destination IP
+            dest_ip_bytes = self.dst_addr.encode('utf-8')
+            header += bytes([len(dest_ip_bytes)])  # Length of IP string
+            header += dest_ip_bytes  # IP address string
+
             header += bytes([len(tensor_shape)])  # Number of dimensions
             
             # Add each dimension (4 bytes each)
@@ -399,11 +424,19 @@ class FederatedNode:
                     actual_data = data_with_header[1:]  # Rest is actual data
 
                     receive_byte_count = len(actual_data)
-                    
+
                     if data_type == DataType.WEIGHTS:
                         self._process_received_weights(actual_data)
                     elif data_type == DataType.IMAGE:
-                        self._process_received_image(actual_data)
+                        # Read destination IP
+                        dest_ip_len = actual_data[0]
+                        dest_ip = actual_data[1:1+dest_ip_len].decode('utf-8')
+
+                        if self.role == NodeRole.SERVER and dest_ip != self.driver.src_addr:
+                            self.driver.dst_addr = (dest_ip, self.DEFAULT_PORT)
+                            self.driver.send_data(data_with_header)
+                        else:
+                            self._process_received_image(actual_data[1 + dest_ip_len:])
                     else:
                         logger.warning(f"Unknown data type received: {data_type}")
                     
@@ -773,9 +806,9 @@ def main():
     parser.add_argument("--interface", default="tun0", help="Network interface")
     parser.add_argument("--src-ip", default="127.0.0.1", help="Source IP address")
     parser.add_argument("--dst-ip", default="127.0.0.1", help="Destination IP address")
-    parser.add_argument("--src-port", type=int, default=9998, help="Source port")
+    parser.add_argument("--src-port", type=int, default=9999, help="Source port")
     parser.add_argument("--dst-port", type=int, default=9999, help="Destination port")
-    parser.add_argument("--sim", action="store_true", default=True, help="Simulation mode")
+    parser.add_argument("--sim", action="store_true", default=False, help="Simulation mode")
     
     # Model configuration
     parser.add_argument("--model-config", required=True, help="Path to model config file")

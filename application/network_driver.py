@@ -51,16 +51,6 @@ class ChunkHeader:
             total_chunks=int(parts[2])
         ), chunk
 
-def get_ip_from_iface(iface: str) -> str:
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    return socket.inet_ntoa(
-        fcntl.ioctl(
-            s.fileno(),
-            0x8915,  # SIOCGIFADDR
-            struct.pack('256s', iface[:15].encode('utf-8'))
-        )[20:24]
-    )
-
 class NetworkDriverEntity:
     """
     Improved network driver for sending/receiving data with chunking support.
@@ -80,7 +70,7 @@ class NetworkDriverEntity:
     def __init__(
         self,
         tun_iface: str = None,
-        src_addr: Tuple[str, int] = ("127.0.0.1", 9998),
+        src_addr: Tuple[str, int] = ("127.0.0.1", 9999),
         dst_addr: Tuple[str, int] = ("127.0.0.1", 9999),
         sim_mode: bool = True
     ):
@@ -131,37 +121,12 @@ class NetworkDriverEntity:
             'errors': 0
         }
 
-    def detect_interface(self) -> bool:
-        """Check if TUN interface exists in system"""
-        if self.sim_mode:
-            logger.info(f"Simulation mode: bypassing interface check for {self.tun_iface}")
-            return True
-            
-        exists = os.path.exists(f"/sys/class/net/{self.tun_iface}")
-        if exists:
-            logger.info(f"Found interface: {self.tun_iface}")
-        else:
-            logger.warning(f"Interface not found: {self.tun_iface}")
-        return exists
-
     def init_connection(self) -> bool:
         """Initialize network connection"""
         try:
             # Create UDP socket
             self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             self.sock.settimeout(self.SOCKET_TIMEOUT)
-            # self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-
-            # Force bind to oaitun_ueX (needs root privileges)
-            if not self.sim_mode:
-                self.sock.setsockopt(
-                    socket.SOL_SOCKET,
-                    socket.SO_BINDTODEVICE,
-                    self.tun_iface.encode()
-                )
-                logger.info(f"Socket bound to device {self.tun_iface}")
-
-                self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 
             # Bind to source address
             self.sock.bind(self.src_addr)
