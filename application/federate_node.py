@@ -432,7 +432,7 @@ class FederatedNode:
                         dest_ip_len = actual_data[0]
                         dest_ip = actual_data[1:1+dest_ip_len].decode('utf-8')
 
-                        if self.role == NodeRole.SERVER and dest_ip != self.driver.src_addr:
+                        if self.role == NodeRole.SERVER and dest_ip != self.driver.src_addr[0]:
                             self.driver.dst_addr = (dest_ip, self.DEFAULT_PORT)
                             self.driver.send_data(data_with_header)
                         else:
