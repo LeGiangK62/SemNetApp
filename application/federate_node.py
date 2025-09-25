@@ -289,13 +289,13 @@ class FederatedNode:
                 success = self.driver.send_data(data_with_header)
 
                 if success:
-                    byte_count = len(data_with_header)
                     logger.info("Sent weights to server")
                     with self._lock:
                         self._stats['weights_sent'] += 1
                 else:
-                    byte_count = 0
                     logger.error("Failed to send weights")
+
+            byte_count = len(data_with_header) if success else 0
             
             logger.info(f"Sent {byte_count:.2f} bytes of weights")
             return success, byte_count

@@ -220,12 +220,7 @@ class FederatedGUI:
         self.log_buffer = deque(maxlen=1000)  # Limit log history
         self.stats_update_counter = 0
         self.start_time = None
-
-        self.upload_data_mb = 0.0
-        self.upload_duration = 0.0
-
-        self.download_data_mb = 0.0
-        self.download_duration = 0.0        
+        self._statistics_running = False  # Add this flag    
         
         self._setup_window()
         # self._setup_styles()
@@ -925,6 +920,97 @@ class FederatedGUI:
                 self.stat_labels[stat_key].config(text=str(value))
             except:
                 pass
+
+    def _start_statistics_monitoring(self):
+        """Start monitoring statistics from the node"""
+        self._statistics_running = True
+        self._update_statistics_from_node()
+
+    def _stop_statistics_monitoring(self):
+        """Stop statistics monitoring"""
+        self._statistics_running = False
+
+    def _update_statistics_from_node(self):
+        """Update statistics from the actual node"""
+        if not self._statistics_running:
+            return
+            
+        if self.node and not DEMO_MODE:
+            try:
+                # Get statistics from the node
+                stats = self.node.statistics
+                
+                # Debug logging to see what we're getting
+                # self._log(f"Node stats: {stats}", "DEBUG")
+                
+                # Map node statistics to GUI display labels with error handling
+                stat_mappings = {
+                    # Node key -> GUI label key
+                    'weights_sent': 'weights_sent',
+                    'weights_received': 'weights_recv',  # Note the difference
+                    'weights_recv': 'weights_recv',      # Handle both variants
+                    'images_sent': 'images_sent', 
+                    'images_received': 'images_recv',    # Note the difference
+                    'images_recv': 'images_recv',        # Handle both variants
+                    'training_rounds': 'rounds',
+                    'rounds': 'rounds'                   # Handle both variants
+                }
+                
+                # Update the displayed statistics
+                for node_key, gui_key in stat_mappings.items():
+                    if node_key in stats and gui_key in self.stat_labels:
+                        try:
+                            value = stats[node_key]
+                            current_text = self.stat_labels[gui_key].cget("text")
+                            
+                            # Only update if value changed to avoid unnecessary redraws
+                            if str(value) != current_text:
+                                self.stat_labels[gui_key].config(text=str(value))
+                                
+                                # Log significant changes
+                                if node_key in ['weights_received', 'weights_recv', 'images_received', 'images_recv']:
+                                    if int(value) > 0 and current_text == "0":
+                                        packet_type = "weights" if "weights" in node_key else "images"
+                                        self._log(f"First {packet_type} received - statistics updated", "INFO")
+                                        
+                        except (ValueError, tk.TclError) as e:
+                            self._log(f"Error updating stat {gui_key}: {e}", "DEBUG")
+                
+                # Update network speed displays if there's new data
+                self._check_and_update_speeds()
+                
+            except Exception as e:
+                self._log(f"Error updating statistics: {e}", "ERROR")
+                import traceback
+                self._log(f"Statistics error traceback: {traceback.format_exc()}", "DEBUG")
+        
+        # Schedule next update
+        if self._statistics_running:
+            self.root.after(2000, self._update_statistics_from_node)
+
+    def _check_and_update_speeds(self):
+        """Check for speed updates and display them"""
+        if not self.node:
+            return
+            
+        try:
+            # Check for upload activity
+            if self.upload_data_mb > 0:
+                self.monitors["upload"].show_speed(
+                    self.upload_data_mb / (1024*1024),  # Convert to MB
+                    self.upload_duration
+                )
+            
+            # Check for download activity
+            download_data, download_duration = self.node.get_download_speed()
+            if download_data > 0:
+                self.monitors["download"].show_speed(
+                    download_data / (1024*1024),  # Convert to MB
+                    download_duration
+                )
+                    
+        except Exception as e:
+            self._log(f"Error updating speeds: {e}", "DEBUG")
     
     def _create_log_section(self, parent):
         """Create log section with smooth scrolling and filtering"""
@@ -1023,8 +1109,9 @@ class FederatedGUI:
             # Create node configuration
             config = self._create_node_config()
             
-            # Start node in background
+            # Create and start node in background
             self.node = FederatedNode(config)
+            
             self.node_thread = threading.Thread(target=self._run_node, daemon=True)
             self.node_thread.start()
             
@@ -1169,19 +1256,35 @@ class FederatedGUI:
             self.root.after(0, lambda: self._on_action_complete(action_name, f"error: {e}", "ERROR"))
     
     def _on_action_complete(self, action_name, status, level):
-        """Handle action completion"""
+        """Handle action completion with proper statistics update"""
         self._log(f"{action_name} {status}", level)
         self.activity_progress.set_progress(1.0)
         self.root.after(1000, lambda: self.activity_progress.set_progress(0))
         
-        # Update statistics
-        if "weight" in action_name.lower() and status == "completed":
-            self._increment_stat("weights_sent")
-        elif "image" in action_name.lower() and status == "completed":
-            self._increment_stat("images_sent")
+        # Update statistics based on action
+        if status == "completed":
+            if "weight" in action_name.lower():
+                if "send" in action_name.lower():
+                    self._increment_stat("weights_sent")
+                    # Update upload speed display
+                    if self.upload_data_mb > 0:
+                        self.monitors["upload"].show_speed(self.upload_data_mb, self.upload_duration)
+                        self.upload_data_mb = 0.0
+                else:  # received
+                    self._increment_stat("weights_recv")
+                    
+            elif "image" in action_name.lower():
+                if "send" in action_name.lower():
+                    self._increment_stat("images_sent")
+                    # Update upload speed display
+                    if self.upload_data_mb > 0:
+                        self.monitors["upload"].show_speed(self.upload_data_mb, self.upload_duration)
+                        self.upload_data_mb = 0.0
+                else:  # received
+                    self._increment_stat("images_recv")
     
     def _send_weight_action(self):
-        """Actual weight sending logic"""
+        """Actual weight sending logic with speed tracking"""
         if DEMO_MODE:
             time.sleep(1)  # Simulate network delay
             return True
@@ -1189,13 +1292,14 @@ class FederatedGUI:
         start_time = time.time()
         status, byte_count = self.node.send_weights() if self.node else (False, 0)
         
+        # Track upload stats for speed display
         self.upload_duration = time.time() - start_time
         self.upload_data_mb = byte_count / (1024*1024)
 
         return status
     
     def _send_image_action(self):
-        """Actual image sending logic"""
+        """Actual image sending logic with speed tracking"""
         if DEMO_MODE:
             time.sleep(0.8)  # Simulate transfer
             return True
@@ -1203,6 +1307,7 @@ class FederatedGUI:
         start_time = time.time()
         status, byte_count = self.node.transfer_image() if self.node else (False, 0)
 
+        # Track upload stats for speed display
         self.upload_duration = time.time() - start_time
         self.upload_data_mb = byte_count / (1024*1024)
         
@@ -1245,18 +1350,21 @@ class FederatedGUI:
             )
             self.status_indicator.set_status(True, '#107c10')
             self.status_detail.config(text="ON")
-            
+
             # Start uptime counter
             self.start_time = time.time()
             self._update_uptime()
-
-            # Update network speed monitor
-            self._update_speed_monitor("upload")
-            self._update_speed_monitor("download")
+            
+            # Initialize speed monitoring (don't start continuous updates yet)
+            self.upload_data_mb = 0.0
+            self.upload_duration = 0.0
+            
+            # Start statistics monitoring
+            self._start_statistics_monitoring()
             
             # Activity animation
             self.activity_progress.set_progress(1.0)
-            self.root.after(1000, lambda: self.activity_progress.set_progress(0))
+            self.root.after(0, lambda: self.activity_progress.set_progress(0))
         else:
             for btn in self.mode_btns:
                 btn.set_status(False)
@@ -1273,6 +1381,9 @@ class FederatedGUI:
             self.status_detail.config(text="OFF")
             self.start_time = None
     
+            # Stop statistics monitoring
+            self._stop_statistics_monitoring()
+    
     def _update_uptime(self):
         """Update uptime display"""
         if self.start_time:
@@ -1285,30 +1396,9 @@ class FederatedGUI:
             if "uptime" in self.stat_labels:
                 self.stat_labels["uptime"].config(text=uptime_str)
             
-            self.root.after(1000, self._update_uptime)
-
-    def _update_speed_monitor(self, type="upload"):
-
-
-        
-        if self.node:
-            if type == "upload":
-                if self.upload_data_mb > 0.0:
-                    self.monitors["upload"].show_speed(
-                        self.upload_data_mb, 
-                        self.upload_duration
-                    )
-                    self.upload_data_mb = 0.0
-            else:
-                data_mb, duration = self.node.get_download_speed()
-
-                if data_mb > 0.0:
-                    self.monitors["download"].show_speed(
-                        data_mb, 
-                        duration
-                    )
-
-            self.root.after(1000, lambda: self._update_speed_monitor(type))
+        # Only schedule next update if still running
+        if self.start_time is not None:
+            self.root.after(2000, self._update_uptime)
 
     def _log(self, message, level="INFO"):
         """Add log message with timestamp and level"""
@@ -1510,22 +1600,8 @@ Features:
     
     def _start_background_tasks(self):
         """Start background tasks for smooth operation"""
-        # Statistics updater
-        self._update_statistics()
-    
-    def _update_statistics(self):
-        """Periodically update statistics"""
-        if self.node and not DEMO_MODE:
-            try:
-                stats = self.node.statistics
-                for key, value in stats.items():
-                    if key in self.stat_labels:
-                        self.stat_labels[key].config(text=str(value))
-            except:
-                pass
-        
-        # Continue updating
-        self.root.after(2000, self._update_statistics)
+        # No additional background tasks needed now
+        pass
     
     def _on_closing(self):
         """Handle window closing with fade out"""
@@ -1562,5 +1638,6 @@ Features:
         self.root.mainloop()
 
 if __name__ == "__main__":
-    app = FederatedGUI()
+    root = tk.Tk()
+    app = FederatedGUI(root)
     app.run()

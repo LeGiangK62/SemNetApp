@@ -62,8 +62,8 @@ class NetworkDriverEntity:
     """
     
     # Constants
-    MAX_CHUNK_SIZE = 6000  # Stay well below 65KB UDP limit
-    CHUNK_DELAY = 0.01     # Delay between chunks (seconds)
+    MAX_CHUNK_SIZE = 65000  # Stay well below 65KB UDP limit
+    CHUNK_DELAY = 0.6     # Delay between chunks (seconds)
     SOCKET_TIMEOUT = 2.0    # Socket timeout (seconds)
     RETRY_ATTEMPTS = 3      # Number of retry attempts for sending
     
@@ -127,6 +127,8 @@ class NetworkDriverEntity:
             # Create UDP socket
             self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             self.sock.settimeout(self.SOCKET_TIMEOUT)
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8*1024*1024)  # Set receive buffer to 1MB
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8*1024*1024)  # Set receive buffer to 1MB
 
             # Bind to source address
             self.sock.bind(self.src_addr)
@@ -251,7 +253,7 @@ class NetworkDriverEntity:
         logger.info("Send worker stopped")
 
     def _receive_worker(self):
-        """Worker thread for receiving data"""
+        """Worker thread for receiving data - FIXED VERSION"""
         logger.info("Receive worker started")
         
         while self.running:
@@ -262,46 +264,68 @@ class NetworkDriverEntity:
                 
                 # Receive packet
                 packet, addr = self.sock.recvfrom(65535)
-                logger.info(f"Received packet from: {addr}")
                 
                 # Parse header and chunk
                 header, chunk = ChunkHeader.from_bytes(packet)
                 
-                # Store chunk
-                self.receive_buffers[header.message_id][header.seq_num] = chunk
-                self.receive_sizes[header.message_id] = header.total_chunks
+                # FIXED: Initialize buffer for new message_id if it doesn't exist
+                with self._lock:  # Protect buffer operations
+                    if header.message_id not in self.receive_buffers:
+                        self.receive_buffers[header.message_id] = {}
+                        self.receive_sizes[header.message_id] = header.total_chunks
+                        logger.debug(f"Initialized buffer for message {header.message_id} expecting {header.total_chunks} chunks")
+                    
+                    # Store chunk
+                    self.receive_buffers[header.message_id][header.seq_num] = chunk
                 
-                logger.debug(f"Received chunk {header.seq_num + 1}/{header.total_chunks} "
+                logger.info(f"Received packet from: {addr}, chunk {header.seq_num + 1}/{header.total_chunks} "
                            f"for message {header.message_id}")
                 
-                # Check if message is complete
-                if len(self.receive_buffers[header.message_id]) == header.total_chunks:
-                    # Reassemble payload
-                    chunks = [self.receive_buffers[header.message_id][i] 
-                             for i in range(header.total_chunks)]
-                    full_payload = b"".join(chunks)
+                with self._lock:
+                    received_chunks = len(self.receive_buffers[header.message_id])
+                    expected_chunks = self.receive_sizes[header.message_id]
                     
-                    # Deserialize and queue
-                    try:
-                        data = pickle.loads(full_payload)
-                        self.receive_queue.put(data)
+                    logger.info(f"Message {header.message_id}: {received_chunks}/{expected_chunks} chunks received")
+                    
+                    if received_chunks == expected_chunks:
+                        logger.info(f"Message {header.message_id} is complete, reassembling...")
                         
-                        # Update statistics
-                        with self._lock:
-                            self.stats['received_messages'] += 1
-                            self.stats['received_bytes'] += len(full_payload)
-                        
-                        logger.info(f"Message {header.message_id} received and reassembled "
-                                  f"({len(full_payload)} bytes)")
-                        
-                    except Exception as e:
-                        logger.error(f"Failed to deserialize payload: {e}")
-                        with self._lock:
+                        # Reassemble payload in correct order
+                        try:
+                            chunks = []
+                            for i in range(expected_chunks):
+                                if i not in self.receive_buffers[header.message_id]:
+                                    raise KeyError(f"Missing chunk {i} for message {header.message_id}")
+                                chunks.append(self.receive_buffers[header.message_id][i])
+                            
+                            full_payload = b"".join(chunks)
+                            
+                            # Deserialize and queue
+                            try:
+                                data = pickle.loads(full_payload)
+                                self.receive_queue.put(data)
+                                
+                                # Update statistics
+                                self.stats['received_messages'] += 1
+                                self.stats['received_bytes'] += len(full_payload)
+                                
+                                logger.info(f"Message {header.message_id} received and reassembled "
+                                          f"({len(full_payload)} bytes)")
+                                
+                            except Exception as e:
+                                logger.error(f"Failed to deserialize payload for message {header.message_id}: {e}")
+                                self.stats['errors'] += 1
+                            
+                        except KeyError as e:
+                            logger.error(f"Missing chunks for message {header.message_id}: {e}")
                             self.stats['errors'] += 1
-                    
-                    # Cleanup buffers
-                    del self.receive_buffers[header.message_id]
-                    del self.receive_sizes[header.message_id]
+                        
+                        finally:
+                            # FIXED: Always cleanup buffers for completed/failed messages
+                            if header.message_id in self.receive_buffers:
+                                del self.receive_buffers[header.message_id]
+                            if header.message_id in self.receive_sizes:
+                                del self.receive_sizes[header.message_id]
                     
             except socket.timeout:
                 continue
