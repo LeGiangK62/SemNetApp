@@ -70,6 +70,7 @@ class NetworkConfig:
     dst_port: int = 9999
     server_ip: str = "10.0.1.1"
     server_port: int = 9999
+    role: str = "client"
     sim_mode: bool = False
 
 
@@ -198,23 +199,12 @@ class FederatedNode:
 
     def _init_components(self):
         """Initialize network driver, model, and image processor."""
-        if self.role == NodeRole.CLIENT:
-            src_ip = self.config.network.src_ip
-            src_port = self.config.network.src_port
-
-            dest_ip = self.config.network.server_ip
-            dest_port = self.config.network.server_port
-        else:
-            src_ip = self.config.network.server_ip
-            src_port = self.config.network.server_port
-            
-            dest_ip = self.config.network.dst_ip
-            dest_port = self.config.network.dst_port
-
         # Network driver
         self.driver = NetworkDriverEntity(
-            src_addr=(src_ip, src_port),
-            dst_addr=(dest_ip, dest_port),
+            src_addr=(self.config.network.src_ip, self.config.network.src_port),
+            dst_addr=(self.config.network.dst_ip, self.config.network.dst_port),
+            server_addr=(self.config.network.server_ip, self.config.network.server_port),
+            role=self.config.network.role,
             sim_mode=self.config.network.sim_mode
         )
 
@@ -261,7 +251,7 @@ class FederatedNode:
             Tuple[bool, int]: (success, number of bytes transferred)
         """
         try:
-            weights = self.model.extract_weights(as_numpy=True, split=False)
+            weights = self.model.extract_weights(as_numpy=True, split=True)
 
             # Serialize the weights dictionary using pickle
             weights_bytes = pickle.dumps(weights)
@@ -434,6 +424,8 @@ class FederatedNode:
 
                         if self.role == NodeRole.SERVER and dest_ip != self.driver.src_addr[0]:
                             self.driver.dst_addr = (dest_ip, self.DEFAULT_PORT)
+                            
+                            logger.info(f"Forwarding image to {dest_ip}")
                             self.driver.send_data(data_with_header)
                         else:
                             self._process_received_image(actual_data[1 + dest_ip_len:])
@@ -449,21 +441,81 @@ class FederatedNode:
         logger.info("Data receiver stopped")
 
     def _process_received_weights(self, weights_data: bytes):
-        """Process received weights data."""
+        """
+        Process received weights data.
+        For server: Accumulate weights from clients and average when timeout or threshold reached.
+        For client: Simply update local weights with received global weights.
+        Handles encoder and decoder weights separately.
+        """
         try:
-            # Convert bytes back to numpy array
-            # Note: You'll need to know the original shape and dtype
-            weights = pickle.loads(weights_data)            
-            self.model.de_extract_weights(weights, as_numpy=True, split=False)
-            self.model.update_weights()
+            weights = pickle.loads(weights_data)
+            
+            if self.role == NodeRole.SERVER:
+                # Initialize accumulated weights if not exists
+                if not hasattr(self, '_accumulated_weights'):
+                    self._accumulated_weights = {'encoder': [], 'decoder': []}
+                    self._min_clients = 2  # Minimum number of clients required for averaging
+                
+                # Split encoder and decoder weights
+                encoder_weights = weights['encoder']
+                decoder_weights = weights['decoder']
+                
+                # Accumulate received weights separately
+                self._accumulated_weights['encoder'].append(encoder_weights)
+                self._accumulated_weights['decoder'].append(decoder_weights)
+                
+                # Check if we should perform averaging and broadcasting
+                should_average = False
+                
+                # Check if we have enough clients
+                if len(self._accumulated_weights['encoder']) >= self._min_clients:
+                    logger.info(f"Received weights from {len(self._accumulated_weights['encoder'])} clients")
+                    should_average = True
+                
+                if should_average:
+                    # Average the accumulated weights for encoder and decoder separately
+                    avg_weights = {'encoder': {}, 'decoder': {}}
+                    
+                    # Process encoder weights
+                    for key in self._accumulated_weights['encoder'][0].keys():
+                        # Stack weights from all clients for this layer
+                        stacked = np.stack([w[key] for w in self._accumulated_weights['encoder']], axis=0)
+                        # Compute mean across clients
+                        avg_weights['encoder'][key] = np.mean(stacked, axis=0)
+                    
+                    # Process decoder weights
+                    for key in self._accumulated_weights['decoder'][0].keys():
+                        # Stack weights from all clients for this layer
+                        stacked = np.stack([w[key] for w in self._accumulated_weights['decoder']], axis=0)
+                        # Compute mean across clients
+                        avg_weights['decoder'][key] = np.mean(stacked, axis=0)
+                    
+                    # Update server's model with averaged weights
+                    self.model.state_dict = self.model.de_extract_weights(weights, as_numpy=True, split=True)
+                    self.model.update_weights()
+                    
+                    # Broadcast the averaged weights to all clients
+                    self.send_weights()
+                    
+                    # Reset accumulation
+                    self._accumulated_weights = {'encoder': [], 'decoder': []}
+                    
+                    logger.info(f"Averaged and broadcast weights from {len(self._accumulated_weights['encoder'])} clients")
+            else:
+                # Client simply updates its weights with received global weights
+                # Note: weights are already split into encoder/decoder parts
+                self.model.de_extract_weights(weights, as_numpy=True, split=True)
+                self.model.update_weights()
+                logger.info("Updated local weights with global weights from server")
             
             with self._lock:
                 self._stats['weights_received'] += 1
             
-            logger.info("Processed received weights")
-            
         except Exception as e:
             logger.error(f"Error processing weights: {e}")
+            logger.debug(f"Weights structure: {type(weights)}")
+            if isinstance(weights, dict):
+                logger.debug(f"Keys in weights: {weights.keys()}")
 
     def _process_received_image(self, image_data: bytes):
         """Process received image data with shape reconstruction."""
@@ -757,6 +809,9 @@ def create_config_from_args(args) -> FederatedNodeConfig:
         src_port=args.src_port,
         dst_ip=args.dst_ip,
         dst_port=args.dst_port,
+        server_ip=args.server_ip,
+        server_port=args.server_port,
+        role=args.role,
         sim_mode=args.sim
     )
     

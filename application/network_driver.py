@@ -62,9 +62,8 @@ class NetworkDriverEntity:
     """
     
     # Constants
-    MAX_CHUNK_SIZE = 65000  # Stay well below 65KB UDP limit
     CHUNK_DELAY = 0.6     # Delay between chunks (seconds)
-    SOCKET_TIMEOUT = 2.0    # Socket timeout (seconds)
+    SOCKET_TIMEOUT = 200.0  # Socket timeout (seconds)
     RETRY_ATTEMPTS = 3      # Number of retry attempts for sending
     
     def __init__(
@@ -72,29 +71,21 @@ class NetworkDriverEntity:
         tun_iface: str = None,
         src_addr: Tuple[str, int] = ("127.0.0.1", 9999),
         dst_addr: Tuple[str, int] = ("127.0.0.1", 9999),
+        server_addr: Tuple[str, int] = ("127.0.0.1", 9999),
+        role: str = "client",
         sim_mode: bool = True
     ):
         """
         Initialize the network driver entity.
-        
-        Args:
-            tun_iface: Network interface name
-            src_addr: Source address tuple (ip, port)
-            dst_addr: Destination address tuple (ip, port)
-            sim_mode: Simulation mode (bypasses interface check)
         """
-        # Network
-        # self.tun_iface = tun_iface
-        # if self.tun_iface and not sim_mode:
-        #     self.src_addr = get_ip_from_iface(self.tun_iface)
-        # else:
-        #     self.src_addr = src_addr
+        self.role = role
 
         self.src_addr = src_addr
         self.sim_mode = sim_mode
         
         self.sock: Optional[socket.socket] = None
         self.dst_addr = dst_addr
+        self.server_addr = server_addr
 
         ip_last = src_addr[0].split('.')[-1]   # take last octet
         self.tun_iface = f"oaitun_ue{ip_last}"
@@ -124,17 +115,49 @@ class NetworkDriverEntity:
     def init_connection(self) -> bool:
         """Initialize network connection"""
         try:
-            # Create UDP socket
-            self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            # Create TCP socket
+            self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             self.sock.settimeout(self.SOCKET_TIMEOUT)
-            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8*1024*1024)  # Set receive buffer to 1MB
-            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8*1024*1024)  # Set receive buffer to 1MB
-
-            # Bind to source address
-            self.sock.bind(self.src_addr)
-
-            logger.info(f"Socket bound to {self.src_addr}")
-            return True
+            
+            # Increase socket buffers for large data transfers
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16*1024*1024)  # Set receive buffer to 16MB
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 16*1024*1024)  # Set send buffer to 16MB
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            
+            # TCP keepalive settings
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)  # Disable Nagle's algorithm
+            
+            # For server role (bind and listen)
+            if self.role == "server":  # Server port
+                self.sock.bind(self.src_addr)
+                self.sock.listen(5)  # Allow up to 5 pending connections
+                logger.info(f"TCP Server listening on {self.src_addr}")
+                self.client_sockets = {}  # Store client connections
+                return True
+                
+            # For client role (connect to server)
+            max_retries = 3
+            retry_delay = 1.0
+            
+            for retry in range(max_retries):
+                try:
+                    self.sock.connect(self.server_addr)
+                    logger.info(f"TCP Client connected to {self.server_addr}")
+                    return True
+                except ConnectionRefusedError:
+                    if retry < max_retries - 1:
+                        logger.warning(f"Connection attempt {retry + 1} failed, retrying in {retry_delay}s...")
+                        time.sleep(retry_delay)
+                        retry_delay *= 2  # Exponential backoff
+                    else:
+                        logger.error(f"Connection refused by {self.server_addr} after {max_retries} attempts")
+                        return False
+                except Exception as e:
+                    logger.error(f"Connection error: {e}")
+                    return False
+                    
+            return False
 
         except Exception as e:
             logger.error(f"Failed to initialize connection: {e}")
@@ -185,7 +208,7 @@ class NetworkDriverEntity:
             return None
 
     def _send_worker(self):
-        """Worker thread for sending data"""
+        """Worker thread for sending data with TCP"""
         logger.info("Send worker started")
         
         while self.running:
@@ -199,48 +222,47 @@ class NetworkDriverEntity:
                 
                 # Generate unique message ID
                 message_id = str(uuid.uuid4())[:8]  # Shorter ID
-                total_chunks = math.ceil(payload_size / self.MAX_CHUNK_SIZE)
                 
-                logger.info(f"Sending message {message_id}: {payload_size} bytes in {total_chunks} chunks")
+                # First send the total size as a header (8 bytes)
+                size_header = struct.pack('!Q', payload_size)
                 
-                # Send chunks with retry logic
                 success = True
-                for seq_num in range(total_chunks):
-                    start = seq_num * self.MAX_CHUNK_SIZE
-                    end = min(start + self.MAX_CHUNK_SIZE, payload_size)
-                    chunk = payload[start:end]
+                try:
+                    if self.role == "server":  # Server mode
+                        # Broadcast to all connected clients
+                        disconnected = []
+                        for addr, client_sock in self.client_sockets.items():
+                            try:
+                                client_sock.sendall(size_header)
+                                client_sock.sendall(payload)
+                                logger.info(f"Data sent to client {addr}")
+                            except Exception as e:
+                                logger.error(f"Failed to send to client {addr}: {e}")
+                                disconnected.append(addr)
+                        
+                        # Remove disconnected clients
+                        for addr in disconnected:
+                            self.client_sockets.pop(addr).close()
+                    else:
+                        # Client mode - send to server
+                        self.sock.sendall(size_header)
+                        self.sock.sendall(payload)
                     
-                    # Create packet with header
-                    header = ChunkHeader(message_id, seq_num, total_chunks)
-                    packet = header.to_bytes() + chunk
-                    
-                    # Try sending with retries
-                    sent = False
-                    for attempt in range(self.RETRY_ATTEMPTS):
-                        try:
-                            self.sock.sendto(packet, self.dst_addr)
-                            sent = True
-                            break
-                        except Exception as e:
-                            logger.warning(f"Send attempt {attempt + 1} failed: {e}")
-                            time.sleep(0.1 * (attempt + 1))  # Exponential backoff
-                    
-                    if not sent:
-                        logger.error(f"Failed to send chunk {seq_num}/{total_chunks}")
-                        success = False
-                        break
-                    
-                    # Small delay between chunks
-                    if seq_num < total_chunks - 1:
-                        time.sleep(self.CHUNK_DELAY)
-                
-                # Update statistics
-                with self._lock:
-                    if success:
+                    # Update statistics
+                    with self._lock:
                         self.stats['sent_messages'] += 1
                         self.stats['sent_bytes'] += payload_size
-                        logger.info(f"Message {message_id} sent successfully")
-                    else:
+                        logger.info(f"Message {message_id} sent successfully ({payload_size} bytes)")
+                        
+                except ConnectionError as e:
+                    logger.error(f"Connection error while sending: {e}")
+                    success = False
+                    with self._lock:
+                        self.stats['errors'] += 1
+                except Exception as e:
+                    logger.error(f"Error sending data: {e}")
+                    success = False
+                    with self._lock:
                         self.stats['errors'] += 1
                         
             except Empty:
@@ -253,7 +275,7 @@ class NetworkDriverEntity:
         logger.info("Send worker stopped")
 
     def _receive_worker(self):
-        """Worker thread for receiving data - FIXED VERSION"""
+        """Worker thread for receiving data with TCP"""
         logger.info("Receive worker started")
         
         while self.running:
@@ -262,73 +284,61 @@ class NetworkDriverEntity:
                     time.sleep(0.1)
                     continue
                 
-                # Receive packet
-                packet, addr = self.sock.recvfrom(65535)
-                
-                # Parse header and chunk
-                header, chunk = ChunkHeader.from_bytes(packet)
-                
-                # FIXED: Initialize buffer for new message_id if it doesn't exist
-                with self._lock:  # Protect buffer operations
-                    if header.message_id not in self.receive_buffers:
-                        self.receive_buffers[header.message_id] = {}
-                        self.receive_sizes[header.message_id] = header.total_chunks
-                        logger.debug(f"Initialized buffer for message {header.message_id} expecting {header.total_chunks} chunks")
-                    
-                    # Store chunk
-                    self.receive_buffers[header.message_id][header.seq_num] = chunk
-                
-                logger.info(f"Received packet from: {addr}, chunk {header.seq_num + 1}/{header.total_chunks} "
-                           f"for message {header.message_id}")
-                
-                with self._lock:
-                    received_chunks = len(self.receive_buffers[header.message_id])
-                    expected_chunks = self.receive_sizes[header.message_id]
-                    
-                    logger.info(f"Message {header.message_id}: {received_chunks}/{expected_chunks} chunks received")
-                    
-                    if received_chunks == expected_chunks:
-                        logger.info(f"Message {header.message_id} is complete, reassembling...")
+                if self.role == "server":  # Server mode
+                    # Accept new connections
+                    try:
+                        client_sock, client_addr = self.sock.accept()
+                        client_sock.settimeout(self.SOCKET_TIMEOUT)
+                        logger.info(f"New client connected: {client_addr}")
                         
-                        # Reassemble payload in correct order
-                        try:
-                            chunks = []
-                            for i in range(expected_chunks):
-                                if i not in self.receive_buffers[header.message_id]:
-                                    raise KeyError(f"Missing chunk {i} for message {header.message_id}")
-                                chunks.append(self.receive_buffers[header.message_id][i])
-                            
-                            full_payload = b"".join(chunks)
-                            
-                            # Deserialize and queue
-                            try:
-                                data = pickle.loads(full_payload)
-                                self.receive_queue.put(data)
-                                
-                                # Update statistics
-                                self.stats['received_messages'] += 1
-                                self.stats['received_bytes'] += len(full_payload)
-                                
-                                logger.info(f"Message {header.message_id} received and reassembled "
-                                          f"({len(full_payload)} bytes)")
-                                
-                            except Exception as e:
-                                logger.error(f"Failed to deserialize payload for message {header.message_id}: {e}")
-                                self.stats['errors'] += 1
-                            
-                        except KeyError as e:
-                            logger.error(f"Missing chunks for message {header.message_id}: {e}")
-                            self.stats['errors'] += 1
+                        with self._lock:
+                            self.client_sockets[client_addr] = client_sock
                         
-                        finally:
-                            # FIXED: Always cleanup buffers for completed/failed messages
-                            if header.message_id in self.receive_buffers:
-                                del self.receive_buffers[header.message_id]
-                            if header.message_id in self.receive_sizes:
-                                del self.receive_sizes[header.message_id]
+                        # Start a new thread to handle this client
+                        client_thread = threading.Thread(
+                            target=self._handle_client,
+                            args=(client_sock, client_addr),
+                            daemon=True,
+                            name=f"ClientHandler-{client_addr[0]}:{client_addr[1]}"
+                        )
+                        client_thread.start()
+                    except socket.timeout:
+                        continue
+                    except Exception as e:
+                        logger.error(f"Error accepting client connection: {e}")
+                        continue
+                else:
+                    # Client mode - receive from server
+                    try:
+                        # First receive the size header (8 bytes for size)
+                        size_bytes = self._recvall(self.sock, 8)
+                        if not size_bytes:
+                            if self.running:
+                                logger.warning("Connection lost with server (EOF)")
+                            break
+                        
+                        payload_size = struct.unpack('!Q', size_bytes)[0]
+                        if payload_size > 100 * 1024 * 1024:  # Sanity check: max 100MB
+                            logger.error(f"Payload size too large: {payload_size} bytes")
+                            continue
+                        
+                        # Now receive the full payload
+                        payload = self._recvall(self.sock, payload_size)
+                        if not payload:
+                            if self.running:
+                                logger.warning("Connection lost with server during payload reception")
+                            break
+                        
+                        # Process the received data
+                        self._process_received_data(payload, ('server', 9999))
+                        
+                    except socket.timeout:
+                        continue
+                    except ConnectionError as e:
+                        if self.running:
+                            logger.error(f"Connection lost with server: {e}")
+                        break
                     
-            except socket.timeout:
-                continue
             except Exception as e:
                 if self.running:  # Only log if not shutting down
                     logger.error(f"Receive worker error: {e}")
@@ -336,6 +346,74 @@ class NetworkDriverEntity:
                         self.stats['errors'] += 1
         
         logger.info("Receive worker stopped")
+
+    def _handle_client(self, client_sock, client_addr):
+        """Handle individual client connection"""
+        logger.info(f"Started handling client {client_addr}")
+        
+        while self.running:
+            try:
+                # Receive size header
+                size_bytes = self._recvall(client_sock, 8)
+                if not size_bytes:
+                    break
+                
+                payload_size = struct.unpack('!Q', size_bytes)[0]
+                
+                # Receive payload
+                payload = self._recvall(client_sock, payload_size)
+                if not payload:
+                    break
+                
+                # Process the received data
+                self._process_received_data(payload, client_addr)
+                
+            except socket.timeout:
+                continue
+            except ConnectionError:
+                break
+            except Exception as e:
+                logger.error(f"Error handling client {client_addr}: {e}")
+                break
+        
+        logger.info(f"Client {client_addr} disconnected")
+        client_sock.close()
+        with self._lock:
+            self.client_sockets.pop(client_addr, None)
+
+    def _recvall(self, sock, n):
+        """Helper method to receive n bytes or return None if EOF is hit"""
+        data = bytearray()
+        while len(data) < n:
+            try:
+                packet = sock.recv(n - len(data))
+                if not packet:
+                    return None
+                data.extend(packet)
+            except socket.timeout:
+                if self.running:
+                    continue
+                else:
+                    return None
+        return bytes(data)
+
+    def _process_received_data(self, payload, addr):
+        """Process received payload data"""
+        try:
+            # Deserialize and queue the data
+            data = pickle.loads(payload)
+            self.receive_queue.put(data)
+            
+            # Update statistics
+            with self._lock:
+                self.stats['received_messages'] += 1
+                self.stats['received_bytes'] += len(payload)
+                logger.info(f"Received {len(payload)} bytes from {addr}")
+        except Exception as e:
+            if self.running:  # Only log if not shutting down
+                logger.error(f"Error processing received data: {e}")
+                with self._lock:
+                    self.stats['errors'] += 1
 
     def print_stats(self):
         """Print current statistics"""

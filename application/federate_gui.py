@@ -1169,6 +1169,7 @@ class FederatedGUI:
                 dst_port=int(self.dst_port_var.get()),
                 server_ip=self.server_ip_var.get(),
                 server_port=int(self.server_port_var.get()),
+                role=self.role_var.get(),
                 sim_mode=sim_mode
             ),
             model=ModelConfig(

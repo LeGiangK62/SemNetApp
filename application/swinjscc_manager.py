@@ -91,7 +91,7 @@ class ModelEntity:
             
             logger.debug(f"De-extracted {len(weights_dict.get('encoder', {}))} encoder, "
                         f"{len(weights_dict.get('decoder', {}))} decoder weights")
-        self.state_dict = new_state
+        return new_state
 
     def update_weights(self):
         """Updates model with state_dict."""
