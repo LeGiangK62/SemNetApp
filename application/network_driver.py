@@ -20,6 +20,7 @@ from typing import Any, Optional, Tuple, Dict
 from dataclasses import dataclass
 import logging
 from queue import Queue, Empty
+import select
 
 # Configure logging
 logging.basicConfig(
@@ -28,28 +29,6 @@ logging.basicConfig(
     datefmt='%H:%M:%S'
 )
 logger = logging.getLogger(__name__)
-
-@dataclass
-class ChunkHeader:
-    """Data structure for chunk headers"""
-    message_id: str
-    seq_num: int
-    total_chunks: int
-    
-    def to_bytes(self) -> bytes:
-        """Serialize header to bytes"""
-        return f"{self.message_id}:{self.seq_num}:{self.total_chunks}|".encode()
-    
-    @classmethod
-    def from_bytes(cls, data: bytes) -> Tuple['ChunkHeader', bytes]:
-        """Deserialize header from bytes"""
-        header_bytes, chunk = data.split(b"|", 1)
-        parts = header_bytes.decode().split(":")
-        return cls(
-            message_id=parts[0],
-            seq_num=int(parts[1]),
-            total_chunks=int(parts[2])
-        ), chunk
 
 class NetworkDriverEntity:
     """
@@ -62,9 +41,7 @@ class NetworkDriverEntity:
     """
     
     # Constants
-    CHUNK_DELAY = 0.6     # Delay between chunks (seconds)
-    SOCKET_TIMEOUT = 200.0  # Socket timeout (seconds)
-    RETRY_ATTEMPTS = 3      # Number of retry attempts for sending
+    SOCKET_TIMEOUT = 600  # Socket timeout (seconds)
     
     def __init__(
         self,
@@ -81,14 +58,10 @@ class NetworkDriverEntity:
         self.role = role
 
         self.src_addr = src_addr
-        self.sim_mode = sim_mode
         
         self.sock: Optional[socket.socket] = None
         self.dst_addr = dst_addr
         self.server_addr = server_addr
-
-        ip_last = src_addr[0].split('.')[-1]   # take last octet
-        self.tun_iface = f"oaitun_ue{ip_last}"
 
         # Data queues (thread-safe)
         self.send_queue: Queue = Queue()
@@ -98,10 +71,6 @@ class NetworkDriverEntity:
         self.running = False
         self.threads: Dict[str, threading.Thread] = {}
         self._lock = threading.Lock()
-        
-        # Receive buffer for chunk reassembly
-        self.receive_buffers: Dict[str, Dict[int, bytes]] = defaultdict(dict)
-        self.receive_sizes: Dict[str, int] = {}
         
         # Statistics
         self.stats = {
@@ -288,7 +257,7 @@ class NetworkDriverEntity:
                     # Accept new connections
                     try:
                         client_sock, client_addr = self.sock.accept()
-                        client_sock.settimeout(self.SOCKET_TIMEOUT)
+                        client_sock.settimeout(None)
                         logger.info(f"New client connected: {client_addr}")
                         
                         with self._lock:
@@ -311,7 +280,7 @@ class NetworkDriverEntity:
                     # Client mode - receive from server
                     try:
                         # First receive the size header (8 bytes for size)
-                        size_bytes = self._recvall(self.sock, 8)
+                        size_bytes = self._recvall(self.sock, 8, self.server_addr, log=False)
                         if not size_bytes:
                             if self.running:
                                 logger.warning("Connection lost with server (EOF)")
@@ -323,14 +292,14 @@ class NetworkDriverEntity:
                             continue
                         
                         # Now receive the full payload
-                        payload = self._recvall(self.sock, payload_size)
+                        payload = self._recvall(self.sock, payload_size, self.server_addr)
                         if not payload:
                             if self.running:
                                 logger.warning("Connection lost with server during payload reception")
                             break
                         
                         # Process the received data
-                        self._process_received_data(payload, ('server', 9999))
+                        self._process_received_data(payload)
                         
                     except socket.timeout:
                         continue
@@ -348,25 +317,28 @@ class NetworkDriverEntity:
         logger.info("Receive worker stopped")
 
     def _handle_client(self, client_sock, client_addr):
-        """Handle individual client connection"""
-        logger.info(f"Started handling client {client_addr}")
-        
+        """Handle individual client connection"""       
         while self.running:
             try:
+                readable, _, _ = select.select([client_sock], [], [], 0.5)
+                
+                if not readable:
+                    continue  # No data available, check self.running
+
                 # Receive size header
-                size_bytes = self._recvall(client_sock, 8)
+                size_bytes = self._recvall(client_sock, 8, client_addr, log=False)
                 if not size_bytes:
                     break
                 
                 payload_size = struct.unpack('!Q', size_bytes)[0]
                 
                 # Receive payload
-                payload = self._recvall(client_sock, payload_size)
+                payload = self._recvall(client_sock, payload_size, client_addr)
                 if not payload:
                     break
                 
                 # Process the received data
-                self._process_received_data(payload, client_addr)
+                self._process_received_data(payload)
                 
             except socket.timeout:
                 continue
@@ -381,23 +353,35 @@ class NetworkDriverEntity:
         with self._lock:
             self.client_sockets.pop(client_addr, None)
 
-    def _recvall(self, sock, n):
+    def _recvall(self, sock, n, address=None, log=True) -> Optional[bytes]:
         """Helper method to receive n bytes or return None if EOF is hit"""
         data = bytearray()
+        last_logged = 0
+        log_interval = 5  # Log every 5%
+        
         while len(data) < n:
             try:
                 packet = sock.recv(n - len(data))
                 if not packet:
                     return None
                 data.extend(packet)
-            except socket.timeout:
-                if self.running:
-                    continue
-                else:
-                    return None
+                
+                if log:
+                    progress = len(data) / n * 100
+                    if progress >= last_logged + log_interval or len(data) == n:
+                        logger.info(f"PROGRESS | {address} | {progress:.1f}% | {len(data)//1024}/{n//1024} KB")
+                        last_logged = progress
+                    
+            except ConnectionError as e:
+                logger.error(f"Connection error during receive: {e}")
+                return None
+            except Exception as e:
+                logger.error(f"Unexpected error during receive: {e}")
+                return None
+
         return bytes(data)
 
-    def _process_received_data(self, payload, addr):
+    def _process_received_data(self, payload):
         """Process received payload data"""
         try:
             # Deserialize and queue the data
@@ -408,7 +392,6 @@ class NetworkDriverEntity:
             with self._lock:
                 self.stats['received_messages'] += 1
                 self.stats['received_bytes'] += len(payload)
-                logger.info(f"Received {len(payload)} bytes from {addr}")
         except Exception as e:
             if self.running:  # Only log if not shutting down
                 logger.error(f"Error processing received data: {e}")
