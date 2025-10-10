@@ -100,6 +100,7 @@ class FederatedNodeConfig:
     weight_send_interval: float = 5.0
     interactive_mode: bool = True
     image_folder: str = None
+    snr: float = 10.0  # SNR in dB for image encoding
     network: NetworkConfig = field(default_factory=NetworkConfig)
     model: ModelConfig = None
     image_processor: ImageProcessorConfig = None
@@ -310,7 +311,7 @@ class FederatedNode:
             img_tensor = self.image_processor.preprocess_image(img, self.model.device)
 
             # Encode image
-            encoded_image = self.model.encoder(img_tensor)
+            encoded_image = self.model.encoder(img_tensor, self.config.snr)
 
             # Get tensor info
             tensor_numpy = encoded_image.cpu().detach().numpy()

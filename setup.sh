@@ -3,7 +3,7 @@ set -e
 
 # --- System Dependency Check and Installation ---
 # List all required system packages in this string, separated by spaces.
-REQUIRED_PACKAGES="python3.12-venv python3-tk"
+REQUIRED_PACKAGES="python3.12-venv python3-tk xterm"
 
 # This will hold the list of packages that are actually missing.
 PACKAGES_TO_INSTALL=""

@@ -9,6 +9,9 @@ from typing import Optional, Dict, Any
 import logging
 import time
 import math
+import os
+import sys
+import traceback
 from dataclasses import dataclass
 from collections import deque
 
@@ -19,6 +22,7 @@ from GUI.rounded_icon import RoundedIconButton
 from GUI.rounded_geometry import rounded_rectangle
 from GUI.smooth_scrolled_text import SmoothScrolledText
 from GUI.smooth_progress_bar import SmoothProgressBar, AnimationState
+from nr_sidelink_model import NRSideLinkRunner
 
 tk.Canvas.rounded_rectangle = rounded_rectangle
 
@@ -603,13 +607,14 @@ class FederatedGUI:
             .grid(row=6, column=0, columnspan=2, sticky='w', padx=15, pady=(15, 5))
 
         network_configs = [
-            ("Source IP", "src_ip_var", "127.0.0.1"),
+            ("Source IP", "src_ip_var", "10.0.1.X"),
             ("Source Port", "src_port_var", "9999"),
-            ("Destination IP", "dst_ip_var", "127.0.0.1"),
+            ("Destination IP", "dst_ip_var", "10.0.1.X"),
             ("Destination Port", "dst_port_var", "9999"),
             ("Server IP", "server_ip_var", "10.0.1.1"),
             ("Server Port", "server_port_var", "9999"),
-            ("Simulation Mode", "sim_mode_var", ["True", "False"], "True"),
+            ("RFSim Server IP", "rf_sim_ip_var", "10.125.68.142"),
+            ("Simulation Mode", "sim_mode_var", ["True", "False"], "False"),
         ]
 
         for i, config in enumerate(network_configs):
@@ -1108,6 +1113,17 @@ class FederatedGUI:
             
             # Create node configuration
             config = self._create_node_config()
+
+            # Initialize and start NR-SideLink
+            self.nr_sidelink = NRSideLinkRunner(
+                repo_path='../FL-SemNet/',
+                role=config.role,
+                ue_id=config.network.src_ip.split('.')[-1],
+                server_ip=self.rf_sim_ip_var.get(),
+                server_port=4048
+            )
+            self._log("Starting 5G NR-SideLink...", "INFO")
+            self.nr_sidelink.run_simulations(snr=float(self.snr_var.get()))
             
             # Create and start node in background
             self.node = FederatedNode(config)
@@ -1162,6 +1178,7 @@ class FederatedGUI:
             training_mode=self.training_var.get(),
             image_folder=self.image_folder_var.get(),
             interactive_mode=False,
+            snr=float(self.snr_var.get()),
             network=NetworkConfig(
                 src_ip=src_ip,
                 src_port=int(self.src_port_var.get()),
@@ -1201,10 +1218,19 @@ class FederatedGUI:
     def _stop_node_thread(self):
         """Stop node in background"""
         try:
+            # Stop the NR-SideLink process
+            if hasattr(self, 'nr_sidelink'):
+                try:
+                    self._log("Stopping 5G NR-SideLink...", "INFO")
+                    self.nr_sidelink.stop()
+                except Exception as e:
+                    self._log(f"Error stopping NR-SideLink: {e}", "ERROR")
+            
+            # Stop the federated node
             if self.node:
                 self.node.stop()
             
-            # Add this: Wait for the thread to terminate
+            # Wait for the thread to terminate
             if self.node_thread:
                 self.node_thread.join(timeout=1)
 
