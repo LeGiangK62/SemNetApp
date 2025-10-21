@@ -103,6 +103,7 @@ class NetworkDriverEntity:
                 self.sock.listen(5)  # Allow up to 5 pending connections
                 logger.info(f"TCP Server listening on {self.src_addr}")
                 self.client_sockets = {}  # Store client connections
+                self.client_queues = {}  # Per-client send queues for broadcasting
                 return True
                 
             # For client role (connect to server)
@@ -194,43 +195,37 @@ class NetworkDriverEntity:
                 
                 # First send the total size as a header (8 bytes)
                 size_header = struct.pack('!Q', payload_size)
-                
-                success = True
+
                 try:
                     if self.role == "server":  # Server mode
-                        # Broadcast to all connected clients
-                        disconnected = []
-                        for addr, client_sock in self.client_sockets.items():
+                        # Broadcast to all connected clients via their queues
+                        with self._lock:
+                            client_addrs = list(self.client_queues.keys())
+
+                        for addr in client_addrs:
                             try:
-                                client_sock.sendall(size_header)
-                                client_sock.sendall(payload)
-                                logger.info(f"Data sent to client {addr}")
+                                # Put serialized payload in each client's queue
+                                self.client_queues[addr].put(payload, timeout=1)
+                                logger.info(f"Data queued for client {addr}")
                             except Exception as e:
-                                logger.error(f"Failed to send to client {addr}: {e}")
-                                disconnected.append(addr)
-                        
-                        # Remove disconnected clients
-                        for addr in disconnected:
-                            self.client_sockets.pop(addr).close()
+                                logger.error(f"Failed to queue data for client {addr}: {e}")
                     else:
                         # Client mode - send to server
                         self.sock.sendall(size_header)
                         self.sock.sendall(payload)
-                    
+
                     # Update statistics
                     with self._lock:
                         self.stats['sent_messages'] += 1
                         self.stats['sent_bytes'] += payload_size
                         logger.info(f"Message {message_id} sent successfully ({payload_size} bytes)")
-                        
+
                 except ConnectionError as e:
                     logger.error(f"Connection error while sending: {e}")
-                    success = False
                     with self._lock:
                         self.stats['errors'] += 1
                 except Exception as e:
                     logger.error(f"Error sending data: {e}")
-                    success = False
                     with self._lock:
                         self.stats['errors'] += 1
                         
@@ -262,7 +257,8 @@ class NetworkDriverEntity:
                         
                         with self._lock:
                             self.client_sockets[client_addr] = client_sock
-                        
+                            self.client_queues[client_addr] = Queue()  # Create queue for this client
+
                         # Start a new thread to handle this client
                         client_thread = threading.Thread(
                             target=self._handle_client,
@@ -317,29 +313,49 @@ class NetworkDriverEntity:
         logger.info("Receive worker stopped")
 
     def _handle_client(self, client_sock, client_addr):
-        """Handle individual client connection"""       
+        """Handle individual client connection - both sending and receiving"""
+        client_queue = self.client_queues[client_addr]
+
         while self.running:
             try:
-                readable, _, _ = select.select([client_sock], [], [], 0.5)
-                
-                if not readable:
-                    continue  # No data available, check self.running
+                # Check for both incoming data and outgoing data to send
+                readable, writable, _ = select.select([client_sock], [client_sock], [], 0.5)
 
-                # Receive size header
-                size_bytes = self._recvall(client_sock, 8, client_addr, log=False)
-                if not size_bytes:
-                    break
-                
-                payload_size = struct.unpack('!Q', size_bytes)[0]
-                
-                # Receive payload
-                payload = self._recvall(client_sock, payload_size, client_addr)
-                if not payload:
-                    break
-                
-                # Process the received data
-                self._process_received_data(payload)
-                
+                # Handle incoming data from client
+                if readable:
+                    # Receive size header
+                    size_bytes = self._recvall(client_sock, 8, client_addr, log=False)
+                    if not size_bytes:
+                        break
+
+                    payload_size = struct.unpack('!Q', size_bytes)[0]
+
+                    # Receive payload
+                    payload = self._recvall(client_sock, payload_size, client_addr)
+                    if not payload:
+                        break
+
+                    # Process the received data
+                    self._process_received_data(payload)
+
+                # Handle outgoing data to client (broadcast)
+                if writable and not client_queue.empty():
+                    try:
+                        # Get data from client-specific queue with short timeout
+                        data = client_queue.get(timeout=0.1)
+
+                        # Send size header and payload
+                        size_header = struct.pack('!Q', len(data))
+                        client_sock.sendall(size_header)
+                        client_sock.sendall(data)
+                        logger.info(f"Broadcast sent to client {client_addr} ({len(data)} bytes)")
+
+                    except Empty:
+                        pass
+                    except Exception as e:
+                        logger.error(f"Failed to send to client {client_addr}: {e}")
+                        break
+
             except socket.timeout:
                 continue
             except ConnectionError:
@@ -347,11 +363,12 @@ class NetworkDriverEntity:
             except Exception as e:
                 logger.error(f"Error handling client {client_addr}: {e}")
                 break
-        
+
         logger.info(f"Client {client_addr} disconnected")
         client_sock.close()
         with self._lock:
             self.client_sockets.pop(client_addr, None)
+            self.client_queues.pop(client_addr, None)
 
     def _recvall(self, sock, n, address=None, log=True) -> Optional[bytes]:
         """Helper method to receive n bytes or return None if EOF is hit"""
