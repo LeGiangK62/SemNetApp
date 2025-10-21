@@ -144,19 +144,23 @@ class NetworkDriverEntity:
             finally:
                 self.sock = None
 
-    def send_data(self, data: Any) -> bool:
+    def send_data(self, data: Any, dest_ip: Optional[str] = None) -> bool:
         """
         Add data to send queue.
-        
+
         Args:
             data: Any pickleable Python object
-            
+            dest_ip: Optional destination IP for targeted forwarding (server only).
+                     If None, broadcasts to all clients (server) or sends to server (client).
+
         Returns:
             bool: Success status
         """
         try:
-            self.send_queue.put(data, timeout=1)
-            logger.info("Data queued for sending")
+            # Package data with destination info
+            package = {'data': data, 'dest_ip': dest_ip}
+            self.send_queue.put(package, timeout=1)
+            logger.info(f"Data queued for sending{f' to {dest_ip}' if dest_ip else ''}")
             return True
         except Exception as e:
             logger.error(f"Failed to queue data: {e}")
@@ -180,35 +184,57 @@ class NetworkDriverEntity:
     def _send_worker(self):
         """Worker thread for sending data with TCP"""
         logger.info("Send worker started")
-        
+
         while self.running:
             try:
-                # Get data from queue (non-blocking with timeout)
-                data = self.send_queue.get(timeout=0.5)
-                
+                # Get package from queue (non-blocking with timeout)
+                package = self.send_queue.get(timeout=0.5)
+
+                # Extract data and destination
+                data = package.get('data')
+                dest_ip = package.get('dest_ip')
+
                 # Serialize
                 payload = pickle.dumps(data)
                 payload_size = len(payload)
-                
+
                 # Generate unique message ID
                 message_id = str(uuid.uuid4())[:8]  # Shorter ID
-                
+
                 # First send the total size as a header (8 bytes)
                 size_header = struct.pack('!Q', payload_size)
 
                 try:
                     if self.role == "server":  # Server mode
-                        # Broadcast to all connected clients via their queues
-                        with self._lock:
-                            client_addrs = list(self.client_queues.keys())
+                        if dest_ip:
+                            # Send to specific client by IP
+                            with self._lock:
+                                target_addr = None
+                                for addr in self.client_queues.keys():
+                                    if addr[0] == dest_ip:
+                                        target_addr = addr
+                                        break
 
-                        for addr in client_addrs:
-                            try:
-                                # Put serialized payload in each client's queue
-                                self.client_queues[addr].put(payload, timeout=1)
-                                logger.info(f"Data queued for client {addr}")
-                            except Exception as e:
-                                logger.error(f"Failed to queue data for client {addr}: {e}")
+                            if target_addr:
+                                try:
+                                    self.client_queues[target_addr].put(payload, timeout=1)
+                                    logger.info(f"Data queued for client {target_addr} (IP: {dest_ip})")
+                                except Exception as e:
+                                    logger.error(f"Failed to queue data for client {target_addr}: {e}")
+                            else:
+                                logger.warning(f"No client found with IP {dest_ip}")
+                        else:
+                            # Broadcast to all connected clients via their queues
+                            with self._lock:
+                                client_addrs = list(self.client_queues.keys())
+
+                            for addr in client_addrs:
+                                try:
+                                    # Put serialized payload in each client's queue
+                                    self.client_queues[addr].put(payload, timeout=1)
+                                    logger.info(f"Data queued for client {addr}")
+                                except Exception as e:
+                                    logger.error(f"Failed to queue data for client {addr}: {e}")
                     else:
                         # Client mode - send to server
                         self.sock.sendall(size_header)
@@ -335,7 +361,7 @@ class NetworkDriverEntity:
                     if not payload:
                         break
 
-                    # Process the received data
+                    # Process the received data locally
                     self._process_received_data(payload)
 
                 # Handle outgoing data to client (broadcast)

@@ -423,13 +423,14 @@ class FederatedNode:
                         dest_ip_len = actual_data[0]
                         dest_ip = actual_data[1:1+dest_ip_len].decode('utf-8')
 
-                        if self.role == NodeRole.SERVER and dest_ip != self.driver.src_addr[0]:
-                            self.driver.dst_addr = (dest_ip, self.DEFAULT_PORT)
-                            
-                            logger.info(f"Forwarding image to {dest_ip}")
-                            self.driver.send_data(data_with_header)
-                        else:
+                        # Check if this image is for us
+                        if dest_ip == self.driver.src_addr[0] or self.role == NodeRole.CLIENT:
+                            # Process the image (for intended recipient or all clients)
                             self._process_received_image(actual_data[1 + dest_ip_len:])
+                        elif self.role == NodeRole.SERVER:
+                            # Server: Forward to the specific destination client
+                            logger.info(f"Forwarding image to {dest_ip}")
+                            self.driver.send_data(data_with_header, dest_ip=dest_ip)
                     else:
                         logger.warning(f"Unknown data type received: {data_type}")
                     
