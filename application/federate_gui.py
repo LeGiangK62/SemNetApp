@@ -774,6 +774,7 @@ class FederatedGUI:
 
         self.utilities = [
             ("📂 View Gallery", self._view_gallery),
+            ("📊 Calculate parameters", self._compute_mse_psnr_ssim)
         ]
 
         self.mode_btns = []
@@ -819,6 +820,8 @@ class FederatedGUI:
         ModernTooltip(self.mode_btns[1], "Transfer test images to other nodes", delay=300)
         ModernTooltip(self.mode_btns[2], "Execute training iteration", delay=300)
         ModernTooltip(self.ulit_btns[0], "View gallery of images", delay=300)
+        ModernTooltip(self.ulit_btns[1], "Calculate MSE, PSNR, and SSIM value", delay=300)
+        
     
     def _create_stats_section(self, parent):
         """Create beautiful statistics section with animations"""
@@ -1118,7 +1121,7 @@ class FederatedGUI:
             self.nr_sidelink = NRSideLinkRunner(
                 repo_path='../FL-SemNet/',
                 role=config.role,
-                ue_id=config.network.src_ip.split('.')[-1],
+                ue_id=int(config.network.src_ip.split('.')[-1]) - 1,
                 server_ip=self.rf_sim_ip_var.get(),
                 server_port=4048
             )
@@ -1264,6 +1267,10 @@ class FederatedGUI:
         """Execute view gallery"""
         self._execute_action("View gallery", self._show_image_action)        
     
+    def _compute_mse_psnr_ssim(self):
+        """Calculate MSE, PSNR, and SSIM"""
+        self._execute_action("Calculate parameters", self._show_mse_psnr_ssim_action)         
+    
     def _execute_action(self, action_name, action_func):
         """Execute action with progress animation"""
         self.activity_progress.set_progress(0.7)
@@ -1357,6 +1364,70 @@ class FederatedGUI:
         
         self.node._cmd_show_received()
         return True
+        
+
+    def _show_mse_psnr_ssim_action(self):
+        """Calculating MSE, PSNR, and SSIM..."""
+        
+        result = self.node._cmd_mse_psnr_ssim()
+
+        mse_value = result.mse
+        psnr_value = result.psnr
+        ssim_value = result.ssim
+
+        # result_window.mainloop()
+        result_window = tk.Toplevel()
+        result_window.title("Calculation Results")
+        result_window.geometry("480x300")  
+        result_window.minsize(480, 300)    
+        result_window.configure(bg="#eef2f7")
+
+        title_label = tk.Label(
+            result_window,
+            text="📊  Calculate the values of MSE, PSNR, and SSIM",
+            font=("Segoe UI", 14, "bold"),
+            bg="#eef2f7",
+            fg="#1a3c60",
+            wraplength=440,  
+            justify="center"
+        )
+        title_label.pack(pady=(20, 10))
+
+        frame = ttk.Frame(result_window, padding=20)
+        frame.pack(pady=10, fill="x", expand=True)
+
+        style = ttk.Style()
+        style.configure("TLabel", font=("Segoe UI", 12))
+
+        ttk.Label(frame, text=f"①  MSE  :  {mse_value:.4f}").pack(anchor="w", pady=4)
+        ttk.Label(frame, text=f"②  PSNR :  {psnr_value:.2f} dB").pack(anchor="w", pady=4)
+        ttk.Label(frame, text=f"③  SSIM :  {ssim_value:.4f}").pack(anchor="w", pady=4)
+
+        if mse_value < 10 and psnr_value > 40 and ssim_value > 0.95:
+            comment = "Excellent quality – the decoded image is almost identical to the original."
+        elif mse_value < 50 and psnr_value > 35 and ssim_value > 0.9:
+            comment = "Good quality – only minor differences are visible."
+        elif mse_value < 200 and psnr_value > 30 and ssim_value > 0.75:
+            comment = "Fair quality – some noticeable degradation in details."
+        else:
+            comment = "Poor quality – significant distortion or loss of information."
+
+        ttk.Label(frame, text=f"=> Evaluation: {comment}", wraplength=440, font=("Segoe UI", 11, "italic")).pack(anchor="w", pady=(10,0))
+
+        ttk.Separator(result_window, orient="horizontal").pack(fill="x", padx=20, pady=(10, 10))
+
+        # close_btn = ttk.Button(result_window, text="Close", command=result_window.destroy)
+        # close_btn.pack(pady=10)
+
+        result_window.update_idletasks()
+        w = result_window.winfo_width()
+        h = result_window.winfo_height()
+        x = (result_window.winfo_screenwidth() // 2) - (w // 2)
+        y = (result_window.winfo_screenheight() // 2) - (h // 2)
+        result_window.geometry(f"+{x}+{y}")
+
+        return True
+
     
     def _set_running(self, running):
         """Update UI state with smooth transitions"""

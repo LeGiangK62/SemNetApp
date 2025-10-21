@@ -20,6 +20,10 @@ from skimage.color import rgb2gray, gray2rgb
 from skimage.metrics import peak_signal_noise_ratio, structural_similarity, mean_squared_error
 import matplotlib.pyplot as plt
 import cv2
+import torch.nn as nn
+
+import torch.nn.functional as F
+import piq
 
 # Configure logging
 logging.basicConfig(
@@ -134,6 +138,8 @@ class ImageProcessor:
             'preprocessing_ops': 0, 'postprocessing_ops': 0, 'comparisons': 0
         }
 
+        self.counter = 0  # Counter for image selection
+
         logger.info(f"ImageProcessor initialized: {self.config.target_size}, "
                    f"cache_size={self.config.max_cache_size}")
 
@@ -236,7 +242,11 @@ class ImageProcessor:
                 if not available:
                     raise ImageProcessorError("No images available")
                 
-                selected = np.random.choice(available) if self.config.random_select else available[0]
+                self.counter += 1
+                if self.counter >= len(available):
+                    self.counter = 0
+
+                selected = np.random.choice(available) if self.config.random_select else available[self.counter]
                 
                 if isinstance(selected, Path):
                     img = self._load_with_cache(str(selected), lambda: io.imread(selected))
@@ -398,30 +408,68 @@ class ImageProcessor:
             return hist_corr, edge_sim
         except Exception:
             return 0.0, 0.0
+    
+    def get_psnr(image, gt, max_val=255, mse=None):
+        if mse is None:
+            mse = F.mse_loss(image, gt)
+        mse = torch.tensor(mse) if not isinstance(mse, torch.Tensor) else mse
+
+        psnr = 10 * torch.log10(max_val**2 / mse)
+        return psnr, mse
+
+    def compute_ssim(gt, recon):
+        # Normalize [0,1]
+        gt = gt.float()
+        recon = recon.float()
+        gt = torch.clamp((gt - gt.min()) / (gt.max() - gt.min() + 1e-8), 0, 1)
+        recon = torch.clamp((recon - recon.min()) / (recon.max() - recon.min() + 1e-8), 0, 1)
+
+        if gt.ndim == 4:  # Batch figures
+            N = gt.shape[0]
+            ssim_vals = torch.zeros(N)
+            for i in range(N):
+                recon_img = recon[i].unsqueeze(0)  # [1, C, H, W]
+                gt_img = gt[i].unsqueeze(0)
+                ssim_vals[i] = piq.ssim(gt_img, recon_img, data_range=1.0)
+            mean_ssim = torch.mean(ssim_vals)
+            print(f"Average SSIM = {mean_ssim.item():.4f}")
+            return mean_ssim.item()
+        else:  # a figure
+            if gt.ndim == 3:
+                gt = gt.unsqueeze(0)
+                recon = recon.unsqueeze(0)
+            ssim_val = piq.ssim(gt, recon, data_range=1.0)
+            print(f"SSIM = {ssim_val.item():.4f}")
+            return ssim_val.item()
+    def image_normalization(norm_type):
+        def _inner(tensor: torch.Tensor):
+            if norm_type == 'normalization':
+                return tensor / 255.0
+            elif norm_type == 'denormalization':
+                return tensor * 255.0
+            else:
+                raise Exception('Unknown type of normalization')
+        return _inner
 
     def compare_images(self, img1: np.ndarray, img2: np.ndarray, 
                       include_advanced: bool = True) -> ImageComparisonResult:
         """Compare two images with comprehensive metrics."""
         try:
+
             img1_prep, img2_prep = self._prepare_for_comparison(img1, img2)
             
             # Basic metrics
-            mse_val = mean_squared_error(img1_prep, img2_prep)
-            mae_val = np.mean(np.abs(img1_prep - img2_prep))
-            rmse_val = np.sqrt(mse_val)
+            recon = self.image_normalization('denormalization')(img2_prep)
+            gt = self.image_normalization('denormalization')(img1_prep)
             
-            # PSNR
-            psnr_val = float('inf') if mse_val == 0 else peak_signal_noise_ratio(
-                img1.astype(np.uint8), img2.astype(np.uint8), data_range=255)
+            criterion = nn.MSELoss()
+            
+            loss = criterion(gt, recon) 
+
+            psnr_val, mse_val = self.get_psnr(image=None, gt=None, mse=loss)
             
             # SSIM
-            if img1.ndim == 3 and img1.shape[2] > 1:
-                ssim_val = structural_similarity(img1, img2, multichannel=True, 
-                                               data_range=255, channel_axis=2)
-            else:
-                i1 = img1.squeeze() if img1.ndim == 3 else img1
-                i2 = img2.squeeze() if img2.ndim == 3 else img2
-                ssim_val = structural_similarity(i1, i2, data_range=255)
+            ssim_val = self.compute_ssim(gt=img1_prep, recon=img2_prep)
             
             # Advanced metrics
             hist_corr, edge_sim = None, None
@@ -429,7 +477,7 @@ class ImageProcessor:
                 hist_corr, edge_sim = self._calculate_advanced_metrics(img1_prep, img2_prep)
             
             result = ImageComparisonResult(
-                psnr=psnr_val, ssim=ssim_val, mse=mse_val, mae=mae_val, rmse=rmse_val,
+                psnr=psnr_val, ssim=ssim_val, mse=mse_val,
                 histogram_correlation=hist_corr, edge_similarity=edge_sim
             )
             

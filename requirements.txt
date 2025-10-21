@@ -10,3 +10,4 @@ backpack-for-pytorch==1.6.0
 matplotlib
 scikit-image
 opencv-python
+piq

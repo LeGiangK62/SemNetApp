@@ -209,6 +209,7 @@ if __name__ == "__main__":
     ]
     utilities = [
         ("🖼 View Gallery", lambda: print("View Gallery")),
+        ("📊 Calculate parameters", lambda: print("Calculate parameters"))
     ]
 
     for i, (text, cmd) in enumerate(actions):

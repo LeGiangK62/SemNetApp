@@ -88,7 +88,7 @@ class ImageProcessorConfig:
     image_folder: str
     target_size: Tuple[int, int] = (32, 32)
     channels: int = 3
-    random_select: bool = True
+    random_select: bool = False
     recursive: bool = True
 
 
@@ -587,6 +587,7 @@ class FederatedNode:
             'send_image': self._cmd_send_image,
             'show_received': self._cmd_show_received,  # Display all received images
             'clear_received': self._cmd_clear_received,  # Clear from memory
+            'calculate_image': self._cmd_mse_psnr_ssim,
             'stats': self._cmd_stats,
             'help': self._cmd_help,
             'exit': self._cmd_exit
@@ -617,6 +618,12 @@ class FederatedNode:
     def _cmd_send_image(self):
         """Command: Send image."""
         self.transfer_image()
+
+    def _cmd_mse_psnr_ssim(self):
+        """Command: Calculate MSE, PSNR and SSIM."""
+        image_processor = self.image_processor.list_available_images()
+        self.image_processor.compare_images(image_processor, self._received_images)
+        
 
     def _cmd_show_received(self):
         """Command: Display all received images."""
