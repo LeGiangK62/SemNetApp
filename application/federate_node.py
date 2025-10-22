@@ -159,7 +159,8 @@ class FederatedNode:
 
         # Auto-create received images directory
         self._received_images = []  # List to store all received images
-        
+        self._transferred_images = []  # List to store all transferred (sent) images
+
         # Clean start: delete and recreate received images directory
         self._received_images_dir = Path(config.image_folder) / "received_images"
         
@@ -308,7 +309,10 @@ class FederatedNode:
         try:
             # Load and preprocess image using new processor
             img = self.image_processor.load_image(image_path)
-            img_tensor = self.image_processor.preprocess_image(img, self.model.device)
+            img_tensor, img_resized = self.image_processor.preprocess_image(img, self.model.device)
+
+            # Store the resized image for later display
+            self._transferred_images.append(img_resized)
 
             # Encode image
             encoded_image = self.model.encoder(img_tensor, self.config.snr)
@@ -317,16 +321,16 @@ class FederatedNode:
             tensor_numpy = encoded_image.cpu().detach().numpy()
             tensor_shape = tensor_numpy.shape
             tensor_dtype = tensor_numpy.dtype
-            
+
             # Create header with shape information
-            # Format: 
-            #   data_type (1 byte) + 
+            # Format:
+            #   data_type (1 byte) +
             #   dest_ip_len (1 byte) +
             #   dest_ip_str +
-            #   num_dims (1 byte) + 
-            #   dimensions (4 bytes each) + 
-            #   dtype_len (1 byte) + 
-            #   dtype_str + 
+            #   num_dims (1 byte) +
+            #   dimensions (4 bytes each) +
+            #   dtype_len (1 byte) +
+            #   dtype_str +
             #   data
             header = bytes([DataType.IMAGE])
 
@@ -336,16 +340,16 @@ class FederatedNode:
             header += dest_ip_bytes  # IP address string
 
             header += bytes([len(tensor_shape)])  # Number of dimensions
-            
+
             # Add each dimension (4 bytes each)
             for dim in tensor_shape:
                 header += struct.pack('I', dim)
-            
+
             # Add dtype info
             dtype_str = str(tensor_dtype)
             header += bytes([len(dtype_str)])  # Length of dtype string
             header += dtype_str.encode('utf-8')  # Dtype string
-            
+
             # Add the actual data
             data_with_header = header + tensor_numpy.tobytes()
 
@@ -359,12 +363,12 @@ class FederatedNode:
             else:
                 byte_count = 0
                 logger.error("Failed to transfer image")
-            
-            
+
+
             logger.debug(f"Sent {byte_count:.2f} bytes of image")
-            
+
             return success, byte_count
-            
+
         except Exception as e:
             logger.error(f"Error transferring image: {e}")
             return False, 0
@@ -587,6 +591,8 @@ class FederatedNode:
             'send_weight': self._cmd_send_weight,
             'send_image': self._cmd_send_image,
             'show_received': self._cmd_show_received,  # Display all received images
+            'show_transferred': self._cmd_show_transferred,  # Display all transferred images
+            'show_both': self._cmd_show_both,  # Display both transferred and received images
             'clear_received': self._cmd_clear_received,  # Clear from memory
             'calculate_image': self._cmd_mse_psnr_ssim,
             'stats': self._cmd_stats,
@@ -631,27 +637,68 @@ class FederatedNode:
         if not self._received_images:
             logger.info("No images received yet")
             return
-        
+
         logger.info(f"Displaying {len(self._received_images)} received images:")
-        
+
         # Show info for each image
         for i, img in enumerate(self._received_images, 1):
             logger.info(f"  Image {i}: shape {img.shape}")
-        
+
         # Display all images using image processor
         try:
             titles = [f"Received #{i}" for i in range(1, len(self._received_images) + 1)]
-            
+
             # Use the professional image processor display method
             self.image_processor.display_images(
-                self._received_images, 
+                self._received_images,
                 titles=titles,
                 figsize=(15, 10)  # Larger figure for multiple images
             )
-        
+
         except Exception as e:
             logger.error(f"Error displaying images: {e}")
             logger.info("Images are saved in ./received_images/ folder")
+
+    def _cmd_show_transferred(self):
+        """Command: Display all transferred (sent) images."""
+        if not self._transferred_images:
+            logger.info("No images transferred yet")
+            return
+
+        logger.info(f"Displaying {len(self._transferred_images)} transferred images:")
+
+        # Show info for each image
+        for i, img in enumerate(self._transferred_images, 1):
+            logger.info(f"  Image {i}: shape {img.shape}")
+
+        # Display all images using image processor
+        try:
+            titles = [f"Transferred #{i}" for i in range(1, len(self._transferred_images) + 1)]
+
+            # Use the professional image processor display method
+            self.image_processor.display_images(
+                self._transferred_images,
+                titles=titles,
+                figsize=(15, 10)  # Larger figure for multiple images
+            )
+
+        except Exception as e:
+            logger.error(f"Error displaying images: {e}")
+
+    def _cmd_show_both(self):
+        """Command: Display both transferred and received images in separate figures."""
+        if not self._transferred_images and not self._received_images:
+            logger.info("No images to display (neither transferred nor received)")
+            return
+
+        logger.info("=== Displaying Transferred and Received Images ===")
+
+        # Call existing methods to display images
+        logger.info("\n[Figure 1: Transferred Images]")
+        self._cmd_show_transferred()
+
+        logger.info("\n[Figure 2: Received Images]")
+        self._cmd_show_received()
 
     def _cmd_clear_received(self):
         """Command: Clear received images from memory."""
@@ -676,13 +723,16 @@ class FederatedNode:
         """Command: Show help."""
         help_text = """
 Available commands:
-  send_weight     - Send/broadcast model weights
-  send_image      - Send compressed image
-  show_received   - Display all received images
-  clear_received  - Clear received images from memory
-  stats           - Show node and image processor statistics
-  help            - Show this help message
-  exit            - Stop the node
+  send_weight       - Send/broadcast model weights
+  send_image        - Send compressed image
+  show_received     - Display all received images
+  show_transferred  - Display all transferred (sent) images
+  show_both         - Display both transferred and received images in separate figures
+  clear_received    - Clear received images from memory
+  calculate_image   - Calculate MSE, PSNR, and SSIM metrics
+  stats             - Show node and image processor statistics
+  help              - Show this help message
+  exit              - Stop the node
         """
         logger.info(help_text.strip())
 

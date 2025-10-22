@@ -260,7 +260,7 @@ class ImageProcessor:
         except Exception as e:
             raise ImageProcessorError(f"Failed to load image: {e}")
 
-    def preprocess_image(self, img: np.ndarray, device: str = "cpu") -> torch.Tensor:
+    def preprocess_image(self, img: np.ndarray, device: str = "cpu") -> Tuple[torch.Tensor, np.ndarray]:
         """Convert image to model input tensor."""
         try:
             # Resize with optimal settings
@@ -282,7 +282,7 @@ class ImageProcessor:
             tensor = tensor / 255.0 * (max_val - min_val) + min_val
             
             self._stats['preprocessing_ops'] += 1
-            return tensor.to(device)
+            return tensor.to(device), img_resized
 
         except Exception as e:
             raise ImageProcessorError(f"Preprocessing failed: {e}")
@@ -576,7 +576,7 @@ class ImageProcessor:
                            ) -> Tuple[np.ndarray, torch.Tensor, np.ndarray]:
         """Complete processing pipeline with visualization."""
         original = self.load_image(image_source)
-        tensor = self.preprocess_image(original, device)
+        tensor, _ = self.preprocess_image(original, device)
         reconstructed = self.postprocess_image(tensor)
         
         comparison = self.compare_images(original, reconstructed)

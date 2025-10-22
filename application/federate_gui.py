@@ -1357,12 +1357,12 @@ class FederatedGUI:
         return True
     
     def _show_image_action(self):
-        """Actual image receiving logic"""
+        """Show both received and transferred images in separate figures"""
         if DEMO_MODE:
             time.sleep(0.8)  # Simulate transfer
             return True
-        
-        self.node._cmd_show_received()
+
+        self.node._cmd_show_both()
         return True
         
 

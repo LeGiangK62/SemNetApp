@@ -70,8 +70,9 @@ def run_test_client(config_path, checkpoint_path, src_ip, dst_ip, src_port=9999,
                 dst_ip=dst_ip,
                 src_port=src_port,
                 dst_port=dst_port,
-                server_ip=dst_ip,  # Use destination as server
+                server_ip='127.0.0.1',  # Use destination as server
                 server_port=dst_port,
+                role="client",
                 sim_mode=False
             ),
             model=ModelConfig(
@@ -119,6 +120,7 @@ def run_test_server(config_path, checkpoint_path):
                 dst_port=9998,
                 server_ip ="127.0.0.1",            
                 server_port=9999,
+                role="server",
                 sim_mode=False
             ),
             model=ModelConfig(
