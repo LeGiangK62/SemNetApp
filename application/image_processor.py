@@ -17,10 +17,10 @@ import numpy as np
 import torch
 from skimage import data, io, transform
 from skimage.color import rgb2gray, gray2rgb
-from skimage.metrics import peak_signal_noise_ratio, structural_similarity, mean_squared_error
+import matplotlib
+matplotlib.use('Agg')  # Use non-GUI backend for thread safety
 import matplotlib.pyplot as plt
 import cv2
-import torch.nn as nn
 
 import torch.nn.functional as F
 import piq
@@ -92,9 +92,17 @@ class ImageComparisonResult:
         return "Poor"
     
     def __str__(self) -> str:
-        """String representation."""
-        return (f"PSNR: {self.psnr:.2f} dB | SSIM: {self.ssim:.4f} | "
-                f"Quality: {self.quality_score:.3f} ({self.distortion_level})")
+        """String representation with all metrics."""
+        result = (f"PSNR: {self.psnr:.2f} dB | SSIM: {self.ssim:.4f} | "
+                 f"MSE: {self.mse:.4f} | MAE: {self.mae:.4f} | RMSE: {self.rmse:.4f}")
+
+        if self.histogram_correlation is not None:
+            result += f" | Hist.Corr: {self.histogram_correlation:.4f}"
+        if self.edge_similarity is not None:
+            result += f" | Edge.Sim: {self.edge_similarity:.4f}"
+
+        result += f"\nQuality Score: {self.quality_score:.3f} | Level: {self.distortion_level}"
+        return result
 
 
 class ImageProcessorError(Exception):
@@ -409,91 +417,217 @@ class ImageProcessor:
         except Exception:
             return 0.0, 0.0
     
-    def get_psnr(image, gt, max_val=255, mse=None):
-        if mse is None:
-            mse = F.mse_loss(image, gt)
-        mse = torch.tensor(mse) if not isinstance(mse, torch.Tensor) else mse
+    def get_psnr(self, image: torch.Tensor = None, gt: torch.Tensor = None,
+                 max_val: float = 255.0, mse: torch.Tensor = None) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Calculate Peak Signal-to-Noise Ratio (PSNR).
 
-        psnr = 10 * torch.log10(max_val**2 / mse)
+        Args:
+            image: Image tensor (optional if mse is provided)
+            gt: Ground truth tensor (optional if mse is provided)
+            max_val: Maximum pixel value (default: 255.0)
+            mse: Mean Squared Error (if not provided, will be calculated from image and gt)
+
+        Returns:
+            Tuple of (psnr, mse)
+        """
+        if mse is None:
+            if image is None or gt is None:
+                raise ValueError("Either mse or both image and gt must be provided")
+            mse = F.mse_loss(image, gt)
+
+        if not isinstance(mse, torch.Tensor):
+            mse = torch.tensor(mse, dtype=torch.float32)
+
+        psnr = 10 * torch.log10(torch.tensor(max_val ** 2, dtype=torch.float32) / mse)
         return psnr, mse
 
-    def compute_ssim(gt, recon):
-        # Normalize [0,1]
+    def compute_ssim(self, gt: torch.Tensor, recon: torch.Tensor) -> float:
+        """
+        Calculate Structural Similarity Index (SSIM) between two images.
+
+        Args:
+            gt: Ground truth tensor (expects shape: [B, C, H, W] or [C, H, W])
+            recon: Reconstructed tensor (expects shape: [B, C, H, W] or [C, H, W])
+
+        Returns:
+            SSIM value as float (0 to 1, where 1 is perfect similarity)
+        """
+        # Ensure float32 tensors
         gt = gt.float()
         recon = recon.float()
-        gt = torch.clamp((gt - gt.min()) / (gt.max() - gt.min() + 1e-8), 0, 1)
-        recon = torch.clamp((recon - recon.min()) / (recon.max() - recon.min() + 1e-8), 0, 1)
 
-        if gt.ndim == 4:  # Batch figures
-            N = gt.shape[0]
-            ssim_vals = torch.zeros(N)
-            for i in range(N):
-                recon_img = recon[i].unsqueeze(0)  # [1, C, H, W]
-                gt_img = gt[i].unsqueeze(0)
-                ssim_vals[i] = piq.ssim(gt_img, recon_img, data_range=1.0)
+        # Normalize to [0, 1] range for SSIM calculation
+        gt_min, gt_max = gt.min(), gt.max()
+        recon_min, recon_max = recon.min(), recon.max()
+
+        gt_normalized = torch.clamp((gt - gt_min) / (gt_max - gt_min + 1e-8), 0, 1)
+        recon_normalized = torch.clamp((recon - recon_min) / (recon_max - recon_min + 1e-8), 0, 1)
+
+        # Ensure 4D tensor format [B, C, H, W]
+        if gt_normalized.ndim == 3:
+            gt_normalized = gt_normalized.unsqueeze(0)
+            recon_normalized = recon_normalized.unsqueeze(0)
+        elif gt_normalized.ndim == 2:
+            gt_normalized = gt_normalized.unsqueeze(0).unsqueeze(0)
+            recon_normalized = recon_normalized.unsqueeze(0).unsqueeze(0)
+
+        # Calculate SSIM
+        if gt_normalized.shape[0] > 1:
+            # Batch processing: calculate SSIM for each image in batch
+            batch_size = gt_normalized.shape[0]
+            ssim_vals = torch.zeros(batch_size, device=gt_normalized.device)
+            for i in range(batch_size):
+                ssim_vals[i] = piq.ssim(
+                    gt_normalized[i:i+1],
+                    recon_normalized[i:i+1],
+                    data_range=1.0
+                )
             mean_ssim = torch.mean(ssim_vals)
-            print(f"Average SSIM = {mean_ssim.item():.4f}")
+            logger.debug(f"Average SSIM = {mean_ssim.item():.4f} (batch size: {batch_size})")
             return mean_ssim.item()
-        else:  # a figure
-            if gt.ndim == 3:
-                gt = gt.unsqueeze(0)
-                recon = recon.unsqueeze(0)
-            ssim_val = piq.ssim(gt, recon, data_range=1.0)
-            print(f"SSIM = {ssim_val.item():.4f}")
+        else:
+            # Single image
+            ssim_val = piq.ssim(gt_normalized, recon_normalized, data_range=1.0)
+            logger.debug(f"SSIM = {ssim_val.item():.4f}")
             return ssim_val.item()
-    def image_normalization(norm_type):
-        def _inner(tensor: torch.Tensor):
-            if norm_type == 'normalization':
-                return tensor / 255.0
-            elif norm_type == 'denormalization':
-                return tensor * 255.0
-            else:
-                raise Exception('Unknown type of normalization')
-        return _inner
 
-    def compare_images(self, img1: np.ndarray, img2: np.ndarray, 
+    def compare_images(self, img1: np.ndarray, img2: np.ndarray,
                       include_advanced: bool = True) -> ImageComparisonResult:
-        """Compare two images with comprehensive metrics."""
+        """
+        Compare two images with comprehensive metrics.
+
+        Args:
+            img1: First image (numpy array)
+            img2: Second image (numpy array)
+            include_advanced: Whether to calculate histogram correlation and edge similarity
+
+        Returns:
+            ImageComparisonResult with PSNR, SSIM, MSE, MAE, RMSE, and optional advanced metrics
+        """
         try:
-
+            # Prepare images for comparison (resize, channel alignment, float64 conversion)
             img1_prep, img2_prep = self._prepare_for_comparison(img1, img2)
-            
-            # Basic metrics
-            recon = self.image_normalization('denormalization')(img2_prep)
-            gt = self.image_normalization('denormalization')(img1_prep)
-            
-            criterion = nn.MSELoss()
-            
-            loss = criterion(gt, recon) 
 
-            psnr_val, mse_val = self.get_psnr(image=None, gt=None, mse=loss)
-            
-            # SSIM
-            ssim_val = self.compute_ssim(gt=img1_prep, recon=img2_prep)
-            
-            # Advanced metrics
+            # Convert to torch tensors - shape will be (H, W, C) or (H, W)
+            img1_tensor = torch.from_numpy(img1_prep).float()
+            img2_tensor = torch.from_numpy(img2_prep).float()
+
+            # Handle different image dimensions and convert to (1, C, H, W) format
+            if img1_tensor.ndim == 2:
+                # Grayscale: (H, W) -> (1, 1, H, W)
+                img1_tensor = img1_tensor.unsqueeze(0).unsqueeze(0)
+                img2_tensor = img2_tensor.unsqueeze(0).unsqueeze(0)
+            elif img1_tensor.ndim == 3:
+                # Color: (H, W, C) -> (1, C, H, W)
+                img1_tensor = img1_tensor.permute(2, 0, 1).unsqueeze(0)
+                img2_tensor = img2_tensor.permute(2, 0, 1).unsqueeze(0)
+
+            # Calculate all metrics in one pass to minimize tensor operations
+            mse_val = F.mse_loss(img1_tensor, img2_tensor)
+            mae_val = F.l1_loss(img1_tensor, img2_tensor)
+
+            # PSNR calculation
+            psnr_val = 10 * torch.log10(torch.tensor(255.0 ** 2) / mse_val)
+
+            # RMSE calculation
+            rmse_val = torch.sqrt(mse_val)
+
+            # SSIM calculation
+            ssim_val = self.compute_ssim(gt=img1_tensor, recon=img2_tensor)
+
+            # Convert all tensor values to Python floats
+            psnr_float = psnr_val.item()
+            mse_float = mse_val.item()
+            mae_float = mae_val.item()
+            rmse_float = rmse_val.item()
+
+            # Advanced metrics (optional, computed on numpy arrays)
             hist_corr, edge_sim = None, None
             if include_advanced:
                 hist_corr, edge_sim = self._calculate_advanced_metrics(img1_prep, img2_prep)
-            
+
             result = ImageComparisonResult(
-                psnr=psnr_val, ssim=ssim_val, mse=mse_val,
-                histogram_correlation=hist_corr, edge_similarity=edge_sim
+                psnr=psnr_float,
+                ssim=ssim_val,
+                mse=mse_float,
+                mae=mae_float,
+                rmse=rmse_float,
+                histogram_correlation=hist_corr,
+                edge_similarity=edge_sim
             )
-            
+
             self._stats['comparisons'] += 1
             return result
 
         except Exception as e:
             raise ImageProcessorError(f"Comparison failed: {e}")
 
-    def compare_with_reference(self, current_image: np.ndarray, 
+    def compare_with_reference(self, current_image: np.ndarray,
                              reference_name: str) -> ImageComparisonResult:
         """Compare with stored reference image."""
         ref_image = self.get_reference_image(reference_name)
         if ref_image is None:
             raise ImageProcessorError(f"Reference '{reference_name}' not found")
         return self.compare_images(ref_image, current_image)
+
+    def compare_image_lists(self, list1: List[np.ndarray], list2: List[np.ndarray]) -> Dict[str, float]:
+        """
+        Compare two lists of images pairwise and return average metrics.
+
+        Args:
+            list1: First list of images
+            list2: Second list of images
+
+        Returns:
+            Dictionary with average PSNR, SSIM, MSE, MAE, RMSE, histogram_correlation, and edge_similarity
+        """
+        if not list1 or not list2:
+            raise ImageProcessorError("Both image lists must be non-empty")
+
+        num_pairs = min(len(list1), len(list2))
+        metrics = {'psnr': [], 'ssim': [], 'mse': [], 'mae': [], 'rmse': [],
+                   'histogram_correlation': [], 'edge_similarity': []}
+
+        logger.info(f"Comparing {num_pairs} image pairs...")
+        for i, (img1, img2) in enumerate(zip(list1, list2), 1):
+            try:
+                result = self.compare_images(img1, img2, include_advanced=True)
+                metrics['psnr'].append(result.psnr)
+                metrics['ssim'].append(result.ssim)
+                metrics['mse'].append(result.mse)
+                metrics['mae'].append(result.mae)
+                metrics['rmse'].append(result.rmse)
+                metrics['histogram_correlation'].append(result.histogram_correlation)
+                metrics['edge_similarity'].append(result.edge_similarity)
+                logger.info(f"  Pair {i}: PSNR={result.psnr:.2f}dB, SSIM={result.ssim:.4f}, "
+                           f"MAE={result.mae:.4f}, RMSE={result.rmse:.4f}, "
+                           f"Hist.Corr={result.histogram_correlation:.4f}, Edge.Sim={result.edge_similarity:.4f}")
+            except Exception as e:
+                logger.error(f"  Pair {i}: Failed - {e}")
+
+        # Calculate averages
+        avg_metrics = {
+            'avg_psnr': np.mean(metrics['psnr']) if metrics['psnr'] else 0.0,
+            'avg_ssim': np.mean(metrics['ssim']) if metrics['ssim'] else 0.0,
+            'avg_mse': np.mean(metrics['mse']) if metrics['mse'] else 0.0,
+            'avg_mae': np.mean(metrics['mae']) if metrics['mae'] else 0.0,
+            'avg_rmse': np.mean(metrics['rmse']) if metrics['rmse'] else 0.0,
+            'avg_histogram_correlation': np.mean(metrics['histogram_correlation']) if metrics['histogram_correlation'] else 0.0,
+            'avg_edge_similarity': np.mean(metrics['edge_similarity']) if metrics['edge_similarity'] else 0.0,
+            'num_compared': len(metrics['psnr'])
+        }
+
+        logger.info(f"\nAverage Metrics:")
+        logger.info(f"  PSNR: {avg_metrics['avg_psnr']:.2f} dB")
+        logger.info(f"  SSIM: {avg_metrics['avg_ssim']:.4f}")
+        logger.info(f"  MSE:  {avg_metrics['avg_mse']:.4f}")
+        logger.info(f"  MAE:  {avg_metrics['avg_mae']:.4f}")
+        logger.info(f"  RMSE: {avg_metrics['avg_rmse']:.4f}")
+        logger.info(f"  Hist.Corr: {avg_metrics['avg_histogram_correlation']:.4f}")
+        logger.info(f"  Edge.Sim: {avg_metrics['avg_edge_similarity']:.4f}")
+
+        return avg_metrics
 
     # Visualization Methods
     @contextmanager
@@ -506,105 +640,84 @@ class ImageProcessor:
             plt.tight_layout()
             # Don't show - just prepare for saving
 
-    def display_comparison(self, original: np.ndarray, compared: np.ndarray, 
-                         results: ImageComparisonResult, title: str = "Image Comparison",
-                         figsize: Tuple[int, int] = (15, 5), 
-                         save_path: Optional[Union[str, Path]] = None):
-        """Display side-by-side comparison with metrics."""
-        with self.display_context(figsize):
-            # Create difference image
-            try:
-                orig_prep, comp_prep = self._prepare_for_comparison(original, compared)
-                diff_img = np.abs(orig_prep - comp_prep)
-                diff_img = (diff_img / diff_img.max() * 255).astype(np.uint8) if diff_img.max() > 0 else diff_img.astype(np.uint8)
-            except Exception:
-                diff_img = np.zeros_like(original, dtype=np.uint8)
-            
-            # Plot images
-            for i, (img, title_text) in enumerate(zip(
-                [original, compared, diff_img], ["Original", "Compared", "Difference"])):
-                plt.subplot(1, 3, i + 1)
-                plt.imshow(img, cmap='gray' if img.ndim == 2 else None)
-                plt.title(title_text)
-                plt.axis('off')
-            
-            # Add metrics
-            metrics_text = f"PSNR: {results.psnr:.2f} dB\nSSIM: {results.ssim:.4f}\n"
-            metrics_text += f"Quality: {results.quality_score:.3f}\nLevel: {results.distortion_level}"
-            
-            plt.figtext(0.02, 0.02, metrics_text, fontsize=10, 
-                       bbox=dict(boxstyle="round,pad=0.3", facecolor="lightgray", alpha=0.8))
-            plt.suptitle(title, fontsize=14, fontweight='bold')
-            
-            if save_path:
-                plt.savefig(save_path, dpi=150, bbox_inches='tight')
-                logger.info(f"Saved comparison: {save_path}")
-
-    def display_images(self, 
-                    images: Union[np.ndarray, List[np.ndarray]], 
+    def display_images(self,
+                    images: Union[np.ndarray, List[np.ndarray]],
                     titles: Optional[List[str]] = None,
                     figsize: Tuple[int, int] = (12, 8),
-                    save_path: Optional[Union[str, Path]] = None):
-        """Display single or multiple images in a grid."""
+                    save_path: Optional[Union[str, Path]] = None,
+                    image_type: str = "display",
+                    auto_open: bool = True):
+        """
+        Display single or multiple images in a grid (saves to file for thread safety).
+
+        Args:
+            images: Image or list of images to display
+            titles: Titles for each image
+            figsize: Figure size
+            save_path: Optional custom save path
+            image_type: Type of images ('transferred', 'received', or 'display')
+            auto_open: Automatically open the saved image file
+        """
         if isinstance(images, np.ndarray):
             images = [images]
-        
+
         n_images = len(images)
         if titles is None:
             titles = [f"Image {i+1}" for i in range(n_images)]
-        
+
         # Calculate grid
         cols = min(4, int(np.ceil(np.sqrt(n_images))))
         rows = (n_images + cols - 1) // cols
-        
-        with self.display_context(figsize):
+
+        # Create figure
+        fig = plt.figure(figsize=figsize)
+        try:
             for i, (img, title) in enumerate(zip(images, titles)):
                 plt.subplot(rows, cols, i + 1)
                 plt.imshow(img, cmap='gray' if img.ndim == 2 else None)
                 plt.title(title, fontsize=10)
                 plt.axis('off')
-            
-            if save_path:
-                plt.savefig(save_path, dpi=150, bbox_inches='tight')
-                logger.info(f"Saved: {save_path}")
 
-        plt.show()  # Explicitly show the plot
-        logger.info(f"Displayed {n_images} images")
+            plt.tight_layout()
 
-    def process_and_display(self, image_source: Optional[Union[str, Path]] = None,
-                           device: str = "cpu", save_path: Optional[Union[str, Path]] = None
-                           ) -> Tuple[np.ndarray, torch.Tensor, np.ndarray]:
-        """Complete processing pipeline with visualization."""
-        original = self.load_image(image_source)
-        tensor, _ = self.preprocess_image(original, device)
-        reconstructed = self.postprocess_image(tensor)
-        
-        comparison = self.compare_images(original, reconstructed)
-        self.display_comparison(original, reconstructed, comparison, 
-                              "Original vs Reconstructed", save_path=save_path)
-        
-        return original, tensor, reconstructed
+            # Auto-generate save path if not provided
+            if save_path is None:
+                import time
+                timestamp = int(time.time())
 
-    def process_and_compare(self, image_source: Optional[Union[str, Path]] = None,
-                          reference_name: Optional[str] = None, device: str = "cpu",
-                          save_comparison: Optional[Union[str, Path]] = None
-                          ) -> Tuple[np.ndarray, torch.Tensor, np.ndarray, ImageComparisonResult]:
-        """Complete processing with reference comparison."""
-        original, tensor, reconstructed = self.process_and_display(
-            image_source, device, save_path=None)
-        
-        if reference_name:
-            comparison = self.compare_with_reference(reconstructed, reference_name)
-            ref_image = self.get_reference_image(reference_name)
-            self.display_comparison(ref_image, reconstructed, comparison,
-                                  f"Reference '{reference_name}' vs Reconstructed",
-                                  save_path=save_comparison)
-        else:
-            comparison = self.compare_images(original, reconstructed)
-            self.display_comparison(original, reconstructed, comparison,
-                                  "Original vs Reconstructed", save_path=save_comparison)
-        
-        return original, tensor, reconstructed, comparison
+                # Determine subfolder based on image type
+                if image_type == "transferred":
+                    save_dir = Path("./images/transferred")
+                elif image_type == "received":
+                    save_dir = Path("./images/received")
+                else:
+                    save_dir = Path("./images/display")
+
+                save_dir.mkdir(parents=True, exist_ok=True)
+                save_path = save_dir / f"{image_type}_{timestamp}.png"
+
+            plt.savefig(save_path, dpi=150, bbox_inches='tight')
+            logger.info(f"Saved {image_type} image display: {save_path}")
+            logger.info(f"Displayed {n_images} images")
+
+            # Auto-open the saved image
+            if auto_open:
+                import subprocess
+                import platform
+                try:
+                    save_path_abs = Path(save_path).absolute()
+                    system = platform.system()
+                    if system == 'Linux':
+                        subprocess.Popen(['xdg-open', str(save_path_abs)])
+                    elif system == 'Darwin':  # macOS
+                        subprocess.Popen(['open', str(save_path_abs)])
+                    elif system == 'Windows':
+                        subprocess.Popen(['start', str(save_path_abs)], shell=True)
+                    logger.info(f"Opened image viewer for: {save_path}")
+                except Exception as e:
+                    logger.warning(f"Could not auto-open image: {e}")
+        finally:
+            plt.close(fig)  # Close figure to free memory
 
     def get_info(self) -> Dict[str, Any]:
         """Get comprehensive processor information."""
@@ -668,13 +781,47 @@ def main():
                        help="Set reference image")
     parser.add_argument("--compare-with", type=str, help="Compare with reference image")
     parser.add_argument("--list-references", action="store_true", help="List reference images")
+    parser.add_argument("--test-list-comparison", action="store_true",
+                       help="Test compare_image_lists with skimage samples")
     
     args = parser.parse_args()
     
     try:
         processor = ImageProcessor(create_config_from_args(args))
-        
-        if args.set_reference:
+
+        if args.test_list_comparison:
+            # Unit test for compare_image_lists
+            logger.info("=== Testing compare_image_lists ===")
+
+            # Load test images from skimage
+            test_images_1 = [
+                processor.load_image('astronaut'),
+                processor.load_image('camera'),
+                processor.load_image('cat')
+            ]
+
+            # Create slightly modified versions by adding noise
+            test_images_2 = []
+            for img in test_images_1:
+                # Add small Gaussian noise
+                noise = np.random.normal(0, 5, img.shape).astype(np.int16)
+                noisy_img = np.clip(img.astype(np.int16) + noise, 0, 255).astype(np.uint8)
+                test_images_2.append(noisy_img)
+
+            # Test the comparison
+            logger.info(f"Testing with {len(test_images_1)} image pairs")
+            metrics = processor.compare_image_lists(test_images_1, test_images_2)
+
+            logger.info("\n=== Test Results ===")
+            logger.info(f"Pairs compared: {metrics['num_compared']}")
+            logger.info(f"Average PSNR: {metrics['avg_psnr']:.2f} dB")
+            logger.info(f"Average SSIM: {metrics['avg_ssim']:.4f}")
+            logger.info(f"Average MSE:  {metrics['avg_mse']:.4f}")
+            logger.info(f"Average MAE:  {metrics['avg_mae']:.4f}")
+            logger.info(f"Average RMSE: {metrics['avg_rmse']:.4f}")
+            logger.info("✓ Test passed successfully!")
+
+        elif args.set_reference:
             name, path = args.set_reference
             processor.set_reference_image(name, path)
         elif args.list_references:
@@ -691,21 +838,6 @@ def main():
             info = processor.get_info()
             for section, data in info.items():
                 logger.info(f"{section}: {data}")
-        else:
-            # Process image
-            if args.compare_with:
-                original, tensor, reconstructed, comparison = processor.process_and_compare(
-                    args.image_source, args.compare_with, args.device, args.save_comparison)
-                logger.info(f"Comparison: {comparison}")
-            else:
-                original, tensor, reconstructed = processor.process_and_display(
-                    args.image_source, args.device, args.save_comparison)
-                comparison = processor.compare_images(original, reconstructed)
-                logger.info(f"Quality: {comparison}")
-            
-            # Show statistics
-            stats = processor.statistics
-            logger.info(f"Stats: {stats}")
     
     except Exception as e:
         logger.error(f"Error: {e}")

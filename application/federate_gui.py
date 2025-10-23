@@ -774,7 +774,7 @@ class FederatedGUI:
 
         self.utilities = [
             ("📂 View Gallery", self._view_gallery),
-            ("📊 Calculate parameters", self._compute_mse_psnr_ssim)
+            ("📊 Metrics", self._compute_error)
         ]
 
         self.mode_btns = []
@@ -1267,9 +1267,8 @@ class FederatedGUI:
         """Execute view gallery"""
         self._execute_action("View gallery", self._show_image_action)        
     
-    def _compute_mse_psnr_ssim(self):
-        """Calculate MSE, PSNR, and SSIM"""
-        self._execute_action("Calculate parameters", self._show_mse_psnr_ssim_action)         
+    def _compute_error(self):
+        self._execute_action("Calculate parameters", self._show_error)         
     
     def _execute_action(self, action_name, action_func):
         """Execute action with progress animation"""
@@ -1366,29 +1365,34 @@ class FederatedGUI:
         return True
         
 
-    def _show_mse_psnr_ssim_action(self):
-        """Calculating MSE, PSNR, and SSIM..."""
-        
-        result = self.node._cmd_mse_psnr_ssim()
+    def _show_error(self):
+        """Calculating all image quality metrics..."""
 
-        mse_value = result.mse
-        psnr_value = result.psnr
-        ssim_value = result.ssim
+        result = self.node._cmd_error_check()
+
+        # Extract all available metrics
+        mse_value = result['avg_psnr']
+        psnr_value = result['avg_ssim']
+        ssim_value = result['avg_mse']
+        mae_value = result['avg_mae']
+        rmse_value = result['avg_rmse']
+        hist_corr = result['avg_histogram_correlation']
+        edge_sim = result['avg_edge_similarity']
 
         # result_window.mainloop()
         result_window = tk.Toplevel()
-        result_window.title("Calculation Results")
-        result_window.geometry("480x300")  
-        result_window.minsize(480, 300)    
+        result_window.title("Image Quality Metrics")
+        result_window.geometry("600x450")
+        result_window.minsize(600, 450)
         result_window.configure(bg="#eef2f7")
 
         title_label = tk.Label(
             result_window,
-            text="📊  Calculate the values of MSE, PSNR, and SSIM",
+            text="📊 Image Quality Metrics",
             font=("Segoe UI", 14, "bold"),
             bg="#eef2f7",
             fg="#1a3c60",
-            wraplength=440,  
+            wraplength=560,
             justify="center"
         )
         title_label.pack(pady=(20, 10))
@@ -1398,23 +1402,29 @@ class FederatedGUI:
 
         style = ttk.Style()
         style.configure("TLabel", font=("Segoe UI", 12))
+        style.configure("Section.TLabel", font=("Segoe UI", 11, "bold"))
 
-        ttk.Label(frame, text=f"①  MSE  :  {mse_value:.4f}").pack(anchor="w", pady=4)
-        ttk.Label(frame, text=f"②  PSNR :  {psnr_value:.2f} dB").pack(anchor="w", pady=4)
-        ttk.Label(frame, text=f"③  SSIM :  {ssim_value:.4f}").pack(anchor="w", pady=4)
+        # Basic Error Metrics Section
+        ttk.Label(frame, text="📉 Error Metrics:", style="Section.TLabel").pack(anchor="w", pady=(5, 5))
+        ttk.Label(frame, text=f"  •  MSE   :  {mse_value:.4f}").pack(anchor="w", pady=2, padx=10)
+        ttk.Label(frame, text=f"  •  MAE   :  {mae_value:.4f}").pack(anchor="w", pady=2, padx=10)
+        ttk.Label(frame, text=f"  •  RMSE  :  {rmse_value:.4f}").pack(anchor="w", pady=2, padx=10)
 
-        if mse_value < 10 and psnr_value > 40 and ssim_value > 0.95:
-            comment = "Excellent quality – the decoded image is almost identical to the original."
-        elif mse_value < 50 and psnr_value > 35 and ssim_value > 0.9:
-            comment = "Good quality – only minor differences are visible."
-        elif mse_value < 200 and psnr_value > 30 and ssim_value > 0.75:
-            comment = "Fair quality – some noticeable degradation in details."
-        else:
-            comment = "Poor quality – significant distortion or loss of information."
+        ttk.Separator(frame, orient="horizontal").pack(fill="x", pady=10)
 
-        ttk.Label(frame, text=f"=> Evaluation: {comment}", wraplength=440, font=("Segoe UI", 11, "italic")).pack(anchor="w", pady=(10,0))
+        # Quality Metrics Section
+        ttk.Label(frame, text="📈 Quality Metrics:", style="Section.TLabel").pack(anchor="w", pady=(5, 5))
+        ttk.Label(frame, text=f"  •  PSNR  :  {psnr_value:.2f} dB").pack(anchor="w", pady=2, padx=10)
+        ttk.Label(frame, text=f"  •  SSIM  :  {ssim_value:.4f}").pack(anchor="w", pady=2, padx=10)
 
-        ttk.Separator(result_window, orient="horizontal").pack(fill="x", padx=20, pady=(10, 10))
+        ttk.Separator(frame, orient="horizontal").pack(fill="x", pady=10)
+
+        # Advanced Metrics Section
+        ttk.Label(frame, text="🔬 Advanced Metrics:", style="Section.TLabel").pack(anchor="w", pady=(5, 5))
+        if hist_corr is not None:
+            ttk.Label(frame, text=f"  •  Histogram Correlation  :  {hist_corr:.4f}").pack(anchor="w", pady=2, padx=10)
+        if edge_sim is not None:
+            ttk.Label(frame, text=f"  •  Edge Similarity         :  {edge_sim:.4f}").pack(anchor="w", pady=2, padx=10)
 
         # close_btn = ttk.Button(result_window, text="Close", command=result_window.destroy)
         # close_btn.pack(pady=10)

@@ -594,7 +594,7 @@ class FederatedNode:
             'show_transferred': self._cmd_show_transferred,  # Display all transferred images
             'show_both': self._cmd_show_both,  # Display both transferred and received images
             'clear_received': self._cmd_clear_received,  # Clear from memory
-            'calculate_image': self._cmd_mse_psnr_ssim,
+            'calculate_image': self._cmd_error_check,
             'stats': self._cmd_stats,
             'help': self._cmd_help,
             'exit': self._cmd_exit
@@ -626,10 +626,15 @@ class FederatedNode:
         """Command: Send image."""
         self.transfer_image()
 
-    def _cmd_mse_psnr_ssim(self):
-        """Command: Calculate MSE, PSNR and SSIM."""
-        image_processor = self.image_processor.list_available_images()
-        self.image_processor.compare_images(image_processor, self._received_images)
+    def _cmd_error_check(self) -> Dict[str, float]:
+        """Command: Calculate MSE, PSNR, SSIM, Hist.Corr, Edge.Sim 
+        between transferred and received images."""
+        results = self.image_processor.compare_image_lists(
+            self._transferred_images,
+            self._received_images
+        )
+
+        return results
         
 
     def _cmd_show_received(self):
@@ -652,7 +657,8 @@ class FederatedNode:
             self.image_processor.display_images(
                 self._received_images,
                 titles=titles,
-                figsize=(15, 10)  # Larger figure for multiple images
+                figsize=(15, 10),  # Larger figure for multiple images
+                image_type="received"
             )
 
         except Exception as e:
@@ -679,7 +685,8 @@ class FederatedNode:
             self.image_processor.display_images(
                 self._transferred_images,
                 titles=titles,
-                figsize=(15, 10)  # Larger figure for multiple images
+                figsize=(15, 10),  # Larger figure for multiple images
+                image_type="transferred"
             )
 
         except Exception as e:
